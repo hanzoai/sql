@@ -16,7 +16,7 @@
 # max(declared, published) + a patch, so the series moves on its own from here.
 #
 # No deploy:. universe pins the live tag.
-version: 19.0.0
+version: 19.0.1
 images:
   - name: sql
     context: .

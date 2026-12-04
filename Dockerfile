@@ -80,7 +80,7 @@ RUN cd /tmp && \
     make -j$(nproc) AM_CFLAGS=-fPIC install && \
     cd / && rm -rf /tmp/pcre2-*
 
-# --- zap_fdw (ZAP binary protocol — disabled by default via zap.enabled GUC) ---
+# --- zap_fdw (ZAP binary protocol — enabled by default in conf/postgresql.conf: zap.enabled = true, zap.port = 9651) ---
 COPY contrib/zap_fdw /tmp/zap_fdw
 RUN cd /tmp/zap_fdw && \
     make USE_PGXS=1 PG_CONFIG=/usr/bin/pg_config && \
@@ -142,7 +142,7 @@ COPY --from=builder /usr/lib/postgresql/${PG_MAJOR}/lib/pg_documentdb_extended_r
 COPY --from=builder /usr/lib/postgresql/${PG_MAJOR}/lib/pg_documentdb_extended_rum.so /usr/lib/postgresql/${PG_MAJOR}/lib/
 COPY --from=builder /usr/share/postgresql/${PG_MAJOR}/extension/documentdb_extended_rum* /usr/share/postgresql/${PG_MAJOR}/extension/
 
-# Copy zap_fdw extension (disabled by default — set zap.enabled=true to activate)
+# Copy zap_fdw extension (enabled by default in conf/postgresql.conf: zap.enabled = true, zap.port = 9651)
 COPY --from=builder /usr/lib/postgresql/${PG_MAJOR}/lib/zap_fdw.so /usr/lib/postgresql/${PG_MAJOR}/lib/
 COPY --from=builder /usr/share/postgresql/${PG_MAJOR}/extension/zap_fdw* /usr/share/postgresql/${PG_MAJOR}/extension/
 
@@ -190,7 +190,7 @@ RUN ln -sf /usr/lib/postgresql/${PG_MAJOR}/bin/postgres /usr/local/bin/sqld
 HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --retries=3 \
     CMD pg_isready -U "${SQL_USER:?}" || exit 1
 
-EXPOSE 5432
+EXPOSE 5432 9651
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["sqld", "-c", "config_file=/etc/postgresql/postgresql.conf"]
