@@ -21,3 +21,7 @@ about building PostgreSQL from the source code can be found at
 The latest version of this software, and related software, may be
 obtained at <https://www.postgresql.org/download/>.  For more information
 look at our web site located at <https://www.postgresql.org/>.
+
+## Hanzo Consensus architecture
+
+The target uses PostgreSQL physical replication, declared RPO and safely fenced promotion per replication group. Hanzo Consensus coordinates ownership and epochs; Operator executes promotion and Ingress pins connections to the active writer. Fence direct and existing connections at the mutation boundary. Logical replication is not a substitute for physical HA; major-version upgrades are separate migrations. See [HIP-0125](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0125-consensus-plugin-placement-platform.md). This is the target integration contract, not a claim of shipped implementation.
