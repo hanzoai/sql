@@ -21,3 +21,7 @@ about building PostgreSQL from the source code can be found at
 The latest version of this software, and related software, may be
 obtained at <https://www.postgresql.org/download/>.  For more information
 look at our web site located at <https://www.postgresql.org/>.
+
+## Hanzo HA & Quasar Consensus architecture
+
+Production runs PostgreSQL 18; the HA target uses PostgreSQL physical replication, declared RPO and safely fenced promotion per replication group. Hanzo HA (`hanzoai/ha`, backed by native Quasar consensus from `github.com/luxfi/consensus/protocol/quasar`) coordinates writer ownership and monotonic fencing epochs (with `hanzoai/kine` retained as the Kubernetes compatibility adapter); Rendezvous hashing in `hanzoai/ha` proposes placement preferences only. Operator executes promotion and Hanzo Ingress (`hanzoai/ingress`, retiring and absorbing `hanzo-ha-proxy`) pins connections to the active writer. Fence direct and existing connections at the mutation boundary. Logical replication is not a substitute for physical HA; major-version upgrades are separate migrations. See [HIP-0125](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0125-consensus-plugin-placement-platform.md). This is the target integration contract, not a claim of shipped implementation.
