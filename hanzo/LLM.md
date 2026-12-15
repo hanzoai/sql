@@ -4,6 +4,7 @@
 
 **Hanzo Relational** is a fork of PostgreSQL optimized for the Hanzo AI platform's transactional workloads. It provides:
 
+- **100% Source-Built Container (`ghcr.io/hanzoai/sql:19.0.2`)** - Compiles `sqld` directly from this repository's PostgreSQL 19 C source fork into `/usr/lib/hanzo-sql` on `debian:bookworm-slim` (zero `FROM postgres:*` base image, zero `postgresql-*` apt packages), along with source-built PostGIS, pgvector, pg_cron, pg_documentdb, `contrib/zap_fdw`, and `contrib/hanzo_iam`, driven by a self-contained `entrypoint.sh` (`SQL_*` env vars only).
 - **Primary OLTP Database** - Core business data
 - **pgvector Extension** - Vector embeddings for AI
 - **Multi-tenant Support** - Organization-scoped schemas
@@ -31,12 +32,12 @@ Init script `docker-entrypoint-initdb.d/02-hanzo-ha-fence.sql` installs `hanzo_h
 ## Quick Start
 
 ```bash
-# Start PostgreSQL with Hanzo config
+# Start Hanzo SQL with Hanzo config
 cd hanzo
 docker compose up -d
 
-# Connect to PostgreSQL
-docker exec -it hanzo-postgres psql -U hanzo -d hanzo
+# Connect to Hanzo SQL
+docker exec -it hanzo-sql psql -U hanzo -d hanzo
 ```
 
 ## Hanzo Extensions
@@ -110,9 +111,9 @@ max_parallel_maintenance_workers = 4
 ## Docker Compose
 
 See `hanzo/compose.yml` for local development with:
-- PostgreSQL 17
+- `ghcr.io/hanzoai/sql:19.0.2` (source-built PostgreSQL 19 fork on `debian:bookworm-slim`, canonical `SQL_*` env vars)
 - pgAdmin for management
-- pgvector pre-installed
+- PostGIS, pgvector, pg_cron, pg_documentdb, `zap_fdw`, and `hanzo_iam` pre-installed
 
 ## Related Repositories
 

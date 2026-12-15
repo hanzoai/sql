@@ -629,6 +629,9 @@ zap_resolve_database(void)
 
     if (zap_database && zap_database[0] != '\0')
         return zap_database;
+    db = getenv("SQL_DB");
+    if (db && db[0] != '\0')
+        return db;
     db = getenv("POSTGRES_DB");
     if (db && db[0] != '\0')
         return db;
@@ -896,7 +899,7 @@ _PG_init(void)
                             NULL, &zap_tx_workers, 8, 1, 256,
                             PGC_POSTMASTER, 0, NULL, NULL, NULL);
     DefineCustomStringVariable("zap.database",
-                               "Database the ZAP-HTTP listener connects to (default $POSTGRES_DB).",
+                               "Database the ZAP-HTTP listener connects to (default $SQL_DB).",
                                NULL, &zap_database, NULL,
                                PGC_POSTMASTER, 0, NULL, NULL, NULL);
     DefineCustomIntVariable("zap.tx_idle_timeout",

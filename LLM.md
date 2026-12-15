@@ -8,10 +8,13 @@ database management system.
 
 ## hanzo-sql: the image, native Quasar HA (`hanzo-sql-ha`), and its reconciler
 
-`ghcr.io/hanzoai/sql` is PostgreSQL 19 (`FROM postgres:19.0-bookworm`) with pgvector,
-pg_cron, pg_documentdb, `contrib/zap_fdw`, and `contrib/hanzo_iam`, run as a replicated
-member by `sqlha` -> `hanzo-sql-ha` (`cmd/sqlha/`), backed directly by `hanzoai/ha`
-Quasar consensus (`hanzod` on `127.0.0.1:2379`, zero Patroni/Raft).
+`ghcr.io/hanzoai/sql` compiles `sqld` (`/usr/local/bin/sqld -> /usr/lib/hanzo-sql/bin/postgres`)
+directly from this repository's PostgreSQL 19 C source fork on `debian:bookworm-slim`
+(zero upstream `FROM postgres:*` image and zero `postgresql-*` apt packages), with source-built
+PostGIS, pgvector, pg_cron, pg_documentdb, `contrib/zap_fdw`, and `contrib/hanzo_iam`, a
+self-contained `entrypoint.sh` (`SQL_*` env vars only), and `sqlha` -> `hanzo-sql-ha`
+(`cmd/sqlha/`), backed directly by `hanzoai/ha` Quasar consensus (`hanzod` on `127.0.0.1:2379`,
+zero Patroni/Raft).
 
 - `hanzo-sql-ha` accepts ONLY canonical `SQL_*` and `HANZO_HA_*` env vars and rejects
   any `PATRONI_*` env var fail-closed.

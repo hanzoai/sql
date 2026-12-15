@@ -8,15 +8,9 @@
 #   - Highest-LSN deterministic standby promotion ONLY after Quasar CAS lease win
 #   - Automatic `pg_rewind` rejoin for demoted primaries
 #
-# Zero Patroni / Raft. Only canonical SQL_* and HANZO_HA_* env vars are accepted.
+# Only canonical SQL_* and HANZO_HA_* environment variables are accepted.
+# Legacy HA environment variables are rejected fail-closed by hanzo-sql-ha.
 set -eu
-
-# Explicitly reject any legacy PATRONI_* environment variables.
-patroni_vars=$(env | sed -n 's/^\(PATRONI_[^=]*\)=.*/\1/p')
-if [ -n "$patroni_vars" ]; then
-    echo "sqlha: PATRONI_* environment variables are forbidden; use canonical SQL_* and HANZO_HA_* variables (found: $(echo "$patroni_vars" | tr '\n' ' '))" >&2
-    exit 1
-fi
 
 : "${SQL_NODE_ID:?SQL_NODE_ID is required}"
 : "${SQL_ADVERTISE_ADDR:?SQL_ADVERTISE_ADDR is required}"
@@ -33,9 +27,12 @@ export HANZO_HA_LEASE_TTL="${HANZO_HA_LEASE_TTL:-30s}"
 export HANZO_HA_RENEW_INTERVAL="${HANZO_HA_RENEW_INTERVAL:-5s}"
 export HANZO_HA_DURABILITY="${HANZO_HA_DURABILITY:-financial_sync_strict}"
 
-# The data directory must belong to postgres and be private to it. Walking a
-# populated directory on every boot is slow, so only a mismatch is repaired.
-mkdir -p "$SQL_DATA"
+# Ensure socket and data directories belong to postgres (UID 999) and are private.
+# Walking a populated directory on every boot is slow, so only a mismatch is repaired.
+mkdir -p /var/run/postgresql "$SQL_DATA"
+[ "$(stat -c %U /var/run/postgresql)" = postgres ] || chown postgres:postgres /var/run/postgresql
+chmod 2777 /var/run/postgresql
+
 parent=$(dirname "$SQL_DATA")
 [ "$(stat -c %U "$parent")" = postgres ] || chown -R postgres:postgres "$parent"
 chmod 700 "$SQL_DATA"

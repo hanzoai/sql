@@ -1,25 +1,27 @@
 services:
-  postgres:
-    image: ghcr.io/hanzoai/sql:18
-    container_name: hanzo-postgres
+  sql:
+    image: ghcr.io/hanzoai/sql:19.0.2
+    container_name: hanzo-sql
     ports:
       - "5432:5432"
+      - "9651:9651"
     volumes:
-      - postgres-data:/var/lib/postgresql/data
+      - sql-data:/var/lib/postgresql/data
       - ./init.sql:/docker-entrypoint-initdb.d/99-hanzo-init.sql:ro
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-hanzo}
-      POSTGRES_USER: ${POSTGRES_USER:-hanzo}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hanzo_dev}
-      PGDATA: /var/lib/postgresql/data/pgdata
+      SQL_DB: ${SQL_DB:-hanzo}
+      SQL_USER: ${SQL_USER:-hanzo}
+      SQL_PASSWORD: ${SQL_PASSWORD:-hanzo_dev}
+      SQL_DATA: /var/lib/postgresql/data/pgdata
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-hanzo} -d ${POSTGRES_DB:-hanzo}"]
+      test: ["CMD-SHELL", "pg_isready -U ${SQL_USER:-hanzo} -d ${SQL_DB:-hanzo}"]
       interval: 10s
       timeout: 5s
       retries: 5
     restart: unless-stopped
     command: >
-      postgres
+      sqld
+      -c config_file=/etc/postgresql/postgresql.conf
       -c shared_buffers=256MB
       -c effective_cache_size=768MB
       -c maintenance_work_mem=128MB
@@ -46,11 +48,11 @@ services:
     volumes:
       - pgadmin-data:/var/lib/pgadmin
     depends_on:
-      - postgres
+      - sql
     restart: unless-stopped
 
 volumes:
-  postgres-data:
+  sql-data:
   pgadmin-data:
 
 networks:

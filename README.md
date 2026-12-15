@@ -22,6 +22,14 @@ The latest version of this software, and related software, may be
 obtained at <https://www.postgresql.org/download/>.  For more information
 look at our web site located at <https://www.postgresql.org/>.
 
+## Source-Built Container Image (`ghcr.io/hanzoai/sql`)
+
+`ghcr.io/hanzoai/sql` compiles `sqld` (`/usr/local/bin/sqld -> /usr/lib/hanzo-sql/bin/postgres`) **100% from this repository's PostgreSQL 19 C source fork** (`src/`, `contrib/`) on `debian:bookworm-slim` — with **zero upstream `FROM postgres:*` Docker Hub images** and **zero `postgresql-*` apt packages**:
+
+- **Core server + built-in contrib**: compiled via `./configure --prefix=/usr/lib/hanzo-sql --with-icu --with-openssl --with-lz4 --with-zstd --with-libxml --with-libxslt --with-uuid=e2fs --with-libcurl --with-extra-version=" (Hanzo SQL)"` (`make world-bin && make install-world-bin`).
+- **Extensions built from source against `/usr/lib/hanzo-sql/bin/pg_config`**: `contrib/zap_fdw` (ZAP binary protocol on `:9651`), `contrib/hanzo_iam` (RS256 OAuth validator), PostGIS `3.6.4`, `pgvector` `v0.8.7`, `pg_cron` `v1.6.8`, and `pg_documentdb` `v1.2-0` (`core`, `api`, `extended_rum`).
+- **Self-contained entrypoint (`entrypoint.sh`)**: enforces canonical `SQL_*` environment variables (`SQL_USER`, `SQL_DB`, `SQL_PASSWORD`, `SQL_DATA`, `SQL_HOST_AUTH_METHOD`, `SQL_INITDB_ARGS`, zero `POSTGRES_*` fallback), handles fresh cluster `initdb`, runs `/docker-entrypoint-initdb.d/*`, drops privileges to UID 999 (`postgres`) for seamless PV compatibility, and delegates `sqlha` directly to `/usr/local/bin/sqlha`.
+
 ## Hanzo HA & Quasar Consensus architecture
 
 Hanzo SQL ships 100% native Hanzo HA powered by [`hanzoai/ha`](https://github.com/hanzoai/ha) and Lux Quasar post-quantum consensus (`hanzod` on `127.0.0.1:2379`), with **zero Patroni or Raft**:
