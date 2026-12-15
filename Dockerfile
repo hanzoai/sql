@@ -1,5 +1,15 @@
 ARG PG_MAJOR=19
 ARG PG_VERSION=19.0
+ARG GO_VERSION=1.27
+
+# Stage 0: Build native Go hanzo-sql-ha supervisor (backed by hanzo.ai/ha Quasar consensus)
+FROM golang:${GO_VERSION}-bookworm AS sqlha-builder
+ENV GOTOOLCHAIN=auto
+WORKDIR /src/cmd/sqlha
+COPY cmd/sqlha/go.mod cmd/sqlha/go.sum ./
+RUN go mod download
+COPY cmd/sqlha/ ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/hanzo-sql-ha .
 
 # Stage 1: Build all extensions on Debian (documentdb requires glibc toolchain)
 FROM postgres:${PG_VERSION}-bookworm AS builder
@@ -159,23 +169,20 @@ COPY docker-entrypoint-initdb.d/ /docker-entrypoint-initdb.d/
 # Our names on the outside, upstream's on the inside — see entrypoint.sh.
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 
-# sqlha runs a member of a replicated cluster under Patroni: a leader lease in the
-# Kubernetes API, streaming replication, and promotion when the leader is gone.
+# sqlha runs a member of a replicated cluster under native hanzo-sql-ha backed by
+# hanzoai/ha Quasar consensus (hanzod on 127.0.0.1:2379): monotonic writer leases,
+# hanzo_ha_fence epoch fencing, fail-closed demotion, and pg_rewind rejoin.
 # A single sql runs sqld as before; see sqlha.sh.
-ARG PATRONI_VERSION=4.1.5
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        python3 python3-venv python3-psycopg2 \
-    && python3 -m venv --system-site-packages /opt/patroni \
-    && /opt/patroni/bin/pip install --no-cache-dir "patroni==${PATRONI_VERSION}" \
-    && ln -s /opt/patroni/bin/patroni /usr/local/bin/patroni \
-    && ln -s /opt/patroni/bin/patronictl /usr/local/bin/patronictl \
-    && rm -rf /var/lib/apt/lists/*
+COPY --from=sqlha-builder /out/hanzo-sql-ha /usr/local/bin/hanzo-sql-ha
 COPY sqlha.sh /usr/local/bin/sqlha
 
 # reconcile is the sidecar of a sql pod: on the leader it makes roles, databases,
-# the DCS block and pg_hba equal the declared file the pod mounts. It runs in the
-# patroni venv, which sees psycopg2 and carries PyYAML; --help imports both, so a
-# build whose python lacks either fails here and not in a pod.
+# and grants equal the declared file the pod mounts. It needs only lightweight
+# system Python with psycopg2 and PyYAML (zero Patroni); --help imports both, so
+# a build whose python lacks either fails here and not in a pod.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-psycopg2 python3-yaml \
+    && rm -rf /var/lib/apt/lists/*
 COPY bin/reconcile /usr/local/bin/reconcile
 RUN /usr/local/bin/reconcile --help >/dev/null
 

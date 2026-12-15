@@ -1,37 +1,43 @@
 #!/bin/sh
-# sqlha — sql as one member of a replicated cluster.
+# sqlha — Hanzo SQL native Quasar HA supervisor entrypoint.
 #
-# Patroni holds the cluster's leader lease in the Kubernetes API, streams the
-# leader's WAL to every other member, and promotes a member when the leader's
-# lease lapses. A leader that cannot renew its lease demotes itself, so two
-# members never take writes at once. It labels each pod with its role, and the
-# role label is what the sql Service selects.
+# Runs local PostgreSQL (`sqld`) under `hanzo-sql-ha`, backed directly by
+# `hanzoai/ha` Quasar consensus (`hanzod` on 127.0.0.1:2379 by default):
+#   - Monotonic writer lease + `hanzo_ha_fence` epoch fencing
+#   - Fail-closed demotion (`default_transaction_read_only = on` + stale writer termination)
+#   - Highest-LSN deterministic standby promotion ONLY after Quasar CAS lease win
+#   - Automatic `pg_rewind` rejoin for demoted primaries
 #
-# The cluster's shape is the Patroni config the deployment mounts at
-# SQL_HA_CONFIG. What differs per pod comes from the downward API, here.
+# Zero Patroni / Raft. Only canonical SQL_* and HANZO_HA_* env vars are accepted.
 set -eu
 
-: "${SQL_HA_CONFIG:?}" "${POD_NAME:?}" "${POD_IP:?}" "${POD_NAMESPACE:?}"
-: "${SQL_USER:?}" "${SQL_PASSWORD:?}" "${SQL_REPLICATION_USER:?}" "${SQL_REPLICATION_PASSWORD:?}"
+# Explicitly reject any legacy PATRONI_* environment variables.
+patroni_vars=$(env | sed -n 's/^\(PATRONI_[^=]*\)=.*/\1/p')
+if [ -n "$patroni_vars" ]; then
+    echo "sqlha: PATRONI_* environment variables are forbidden; use canonical SQL_* and HANZO_HA_* variables (found: $(echo "$patroni_vars" | tr '\n' ' '))" >&2
+    exit 1
+fi
 
-export PATRONI_NAME="$POD_NAME"
-export PATRONI_KUBERNETES_NAMESPACE="$POD_NAMESPACE"
-export PATRONI_KUBERNETES_POD_IP="$POD_IP"
-export PATRONI_POSTGRESQL_CONNECT_ADDRESS="$POD_IP:5432"
-export PATRONI_RESTAPI_CONNECT_ADDRESS="$POD_IP:8008"
-export PATRONI_SUPERUSER_USERNAME="$SQL_USER"
-export PATRONI_SUPERUSER_PASSWORD="$SQL_PASSWORD"
-export PATRONI_REWIND_USERNAME="$SQL_USER"
-export PATRONI_REWIND_PASSWORD="$SQL_PASSWORD"
-export PATRONI_REPLICATION_USERNAME="$SQL_REPLICATION_USER"
-export PATRONI_REPLICATION_PASSWORD="$SQL_REPLICATION_PASSWORD"
+: "${SQL_NODE_ID:?SQL_NODE_ID is required}"
+: "${SQL_ADVERTISE_ADDR:?SQL_ADVERTISE_ADDR is required}"
+: "${SQL_USER:?SQL_USER is required}"
+: "${SQL_DB:?SQL_DB is required}"
+: "${SQL_PASSWORD:?SQL_PASSWORD is required}"
+: "${SQL_REPLICATION_USER:?SQL_REPLICATION_USER is required}"
+: "${SQL_REPLICATION_PASSWORD:?SQL_REPLICATION_PASSWORD is required}"
+
+export SQL_DATA="${SQL_DATA:-/var/lib/postgresql/data/pgdata}"
+export HANZO_HA_ENDPOINTS="${HANZO_HA_ENDPOINTS:-127.0.0.1:2379}"
+export HANZO_HA_LEASE_KEY="${HANZO_HA_LEASE_KEY:-/hanzo/ha/pg/writer}"
+export HANZO_HA_LEASE_TTL="${HANZO_HA_LEASE_TTL:-30s}"
+export HANZO_HA_RENEW_INTERVAL="${HANZO_HA_RENEW_INTERVAL:-5s}"
+export HANZO_HA_DURABILITY="${HANZO_HA_DURABILITY:-financial_sync_strict}"
 
 # The data directory must belong to postgres and be private to it. Walking a
 # populated directory on every boot is slow, so only a mismatch is repaired.
-data="${SQL_DATA:-/var/lib/postgresql/data/pgdata}"
-mkdir -p "$data"
-parent=$(dirname "$data")
+mkdir -p "$SQL_DATA"
+parent=$(dirname "$SQL_DATA")
 [ "$(stat -c %U "$parent")" = postgres ] || chown -R postgres:postgres "$parent"
-chmod 700 "$data"
+chmod 700 "$SQL_DATA"
 
-exec gosu postgres patroni "$SQL_HA_CONFIG"
+exec gosu postgres /usr/local/bin/hanzo-sql-ha "$@"

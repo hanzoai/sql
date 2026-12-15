@@ -1,4 +1,4 @@
-#!/opt/patroni/bin/python3
+#!/usr/bin/env python3
 """reconcile: make a sql cluster equal to its declared file.
 
 A container of the sql pod beside sqlha, from the same image. It acts only on

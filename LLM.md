@@ -6,17 +6,31 @@ PostgreSQL Database Management System
 This directory contains the source code distribution of the PostgreSQL
 database management system.
 
-## hanzo-sql: the image and its reconciler
+## hanzo-sql: the image, native Quasar HA (`hanzo-sql-ha`), and its reconciler
 
-`ghcr.io/hanzoai/sql` is PostgreSQL 18 (`FROM postgres:18-bookworm`, not this
-tree's 19beta1 source) with pgvector, pg_cron, pg_documentdb and `contrib/zap_fdw`,
-run as a replicated member by `sqlha` under Patroni.
+`ghcr.io/hanzoai/sql` is PostgreSQL 19 (`FROM postgres:19.0-bookworm`) with pgvector,
+pg_cron, pg_documentdb, `contrib/zap_fdw`, and `contrib/hanzo_iam`, run as a replicated
+member by `sqlha` -> `hanzo-sql-ha` (`cmd/sqlha/`), backed directly by `hanzoai/ha`
+Quasar consensus (`hanzod` on `127.0.0.1:2379`, zero Patroni/Raft).
 
-`bin/reconcile` is the sidecar of a sql pod. Each pass it makes the cluster equal
-a declared file, and acts only on the leader (`pg_is_in_recovery()` false), over
-the local socket; on a standby it does nothing. It reads the file only when its
-bytes equal the SHA-256 it is started with (`--sha256`, an argument in the pod
-spec; a pin beside the file would be edited with it). In order it:
+- `hanzo-sql-ha` accepts ONLY canonical `SQL_*` and `HANZO_HA_*` env vars and rejects
+  any `PATRONI_*` env var fail-closed.
+- Primary holds the Quasar writer lease, monotonically advances `hanzo_ha_fence`, and
+  fails closed (`ALTER SYSTEM SET default_transaction_read_only = on`,
+  `pg_reload_conf()`, and stale writer backend termination) on quorum or lease loss.
+- Standbys write `standby.signal` + `primary_conninfo` pointing at the Quasar lease
+  owner, monitor WAL replay LSN, and when `HANZO_HA_TAKEOVER=1` win highest-LSN
+  selection + Quasar CAS BEFORE running `pg_ctl promote`. Demoted primaries run
+  `pg_rewind` against the new primary before rejoining as standbys.
+- `docker-entrypoint-initdb.d/02-hanzo-ha-fence.sql` installs `hanzo_ha_fence` and
+  `hanzo_ha_assert_writer_epoch(p_service, p_expected_epoch)`.
+
+`bin/reconcile` runs under lightweight system `python3` (`python3-psycopg2`,
+`python3-yaml`, zero Patroni) as the sidecar of a sql pod. Each pass it makes the
+cluster equal a declared file, and acts only on the leader (`pg_is_in_recovery()`
+false), over the local socket; on a standby it does nothing. It reads the file only
+when its bytes equal the SHA-256 it is started with (`--sha256`, an argument in the
+pod spec; a pin beside the file would be edited with it). In order it:
 
 - creates each declared role `LOGIN NOSUPERUSER NOREPLICATION NOBYPASSRLS` with no
   password (`CREATEDB`/`CREATEROLE` only where declared) and sets

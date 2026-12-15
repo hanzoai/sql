@@ -7,9 +7,26 @@
 - **Primary OLTP Database** - Core business data
 - **pgvector Extension** - Vector embeddings for AI
 - **Multi-tenant Support** - Organization-scoped schemas
-- **High Availability** - Streaming replication ready
+- **Native Hanzo HA (Quasar Consensus)** - Zero Patroni/Raft; `hanzo-sql-ha` (`cmd/sqlha/`, entrypoint `sqlha`) coordinates physical streaming replication, monotonic `hanzo_ha_fence` epochs, fail-closed demotion, highest-LSN standby promotion (Quasar CAS before `pg_ctl promote`), and `pg_rewind` rejoin via `hanzoai/ha` and local `hanzod` (`127.0.0.1:2379`).
 
 Repository: https://github.com/hanzoai/sql
+
+## Native Quasar HA Configuration (`sqlha` / `hanzo-sql-ha`)
+
+Canonical environment variables (`PATRONI_*` variables are explicitly rejected):
+
+- `SQL_NODE_ID` (required): stable node/pod ID
+- `SQL_ADVERTISE_ADDR` (required): reachable `host:port` for replication/clients
+- `SQL_DATA` (default `/var/lib/postgresql/data/pgdata`)
+- `SQL_USER`, `SQL_DB`, `SQL_PASSWORD`, `SQL_REPLICATION_USER`, `SQL_REPLICATION_PASSWORD`
+- `HANZO_HA_ENDPOINTS` (default `127.0.0.1:2379` — local `hanzod` Quasar consensus)
+- `HANZO_HA_LEASE_KEY` (default `/hanzo/ha/pg/writer`)
+- `HANZO_HA_LEASE_TTL` (default `30s`)
+- `HANZO_HA_RENEW_INTERVAL` (default `5s`)
+- `HANZO_HA_TAKEOVER` (`1` to enable highest-LSN automatic standby promotion after Quasar CAS win)
+- `HANZO_HA_DURABILITY` (`financial_sync_strict` | `standard_async`, default `financial_sync_strict`)
+
+Init script `docker-entrypoint-initdb.d/02-hanzo-ha-fence.sql` installs `hanzo_ha_fence` and `hanzo_ha_assert_writer_epoch(p_service, p_expected_epoch)` for mutation-boundary epoch checks, and `conf/postgresql.conf` enables `wal_log_hints = on`, `hot_standby = on`, `synchronous_commit = on`, `max_wal_senders = 10`, `max_replication_slots = 10`, and `wal_keep_size = '1GB'`.
 
 ## Quick Start
 

@@ -201,6 +201,8 @@ class Cluster(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        if not shutil.which("patroni") or not (shutil.which("pg_config") or glob.glob("/usr/lib/postgresql/*/bin")):
+            raise unittest.SkipTest("PostgreSQL server binaries and Patroni harness not available in this environment")
         if not CLUSTER:
             CLUSTER.extend(start_cluster())
         cls.root, cls.a, cls.b, cls.base = CLUSTER
