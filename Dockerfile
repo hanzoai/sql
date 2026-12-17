@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 ARG GO_VERSION=1.27
 
 # Stage 1: Build native Go hanzo-sql-ha supervisor (backed by hanzo.ai/ha Quasar consensus)
@@ -5,7 +6,13 @@ FROM golang:${GO_VERSION}-bookworm AS sqlha-builder
 ENV GOTOOLCHAIN=auto
 WORKDIR /src/cmd/sqlha
 COPY cmd/sqlha/go.mod cmd/sqlha/go.sum ./
-RUN go mod download
+RUN --mount=type=secret,id=gh_token \
+    if [ -s /run/secrets/gh_token ]; then \
+      export GIT_CONFIG_COUNT=1 \
+             GIT_CONFIG_KEY_0="url.https://x-access-token:$(cat /run/secrets/gh_token)@github.com/.insteadOf" \
+             GIT_CONFIG_VALUE_0="https://github.com/"; \
+    fi; \
+    go mod download
 COPY cmd/sqlha/ ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/hanzo-sql-ha .
 
