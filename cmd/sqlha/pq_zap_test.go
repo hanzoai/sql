@@ -867,3 +867,38 @@ func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndKine(t *testing.T) {
 		t.Fatalf("BuildKineConfig(SQL_HA_PURE_PQ=true, ECDSA) = %v, want ErrPurePQRequired+ErrNonPQCertificate", err)
 	}
 }
+
+func TestFleetEnvBuilders(t *testing.T) {
+	env := fleetEnv(generateMLDSA65PKI(t))
+	get := func(k string) string { return env[k] }
+	cfg, err := LoadConfigFromEnv(get, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z, err := BuildZAPServerTLSConfig(cfg)
+	if err != nil || z.ClientAuth != tls.RequireAndVerifyClientCert || z.ClientCAs == nil || !z.SessionTicketsDisabled {
+		t.Fatalf("fleet listener: %v", err)
+	}
+	h, err := BuildKineConfig(cfg)
+	if err != nil || !h.PurePQ || !h.RequirePQ || h.TLSConfig.RootCAs == nil || len(h.TLSConfig.Certificates) != 1 {
+		t.Fatalf("fleet kine: %v", err)
+	}
+	if cfg.ZAPBackendAddr != "127.0.0.1:9652" {
+		t.Fatalf("unexpected default backend %q", cfg.ZAPBackendAddr)
+	}
+	env["SQL_ZAP_BACKEND_ADDR"] = "sql.svc:9652"
+	if _, err := LoadConfigFromEnv(get, nil); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("fleet allowed remote plaintext backend: %v", err)
+	}
+	delete(env, "SQL_ZAP_BACKEND_ADDR")
+	env["SQL_ZAP_REQUIRE_CLIENT_CERT"] = "false"
+	if _, err := LoadConfigFromEnv(get, nil); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("opt-out: %v", err)
+	}
+	delete(env, "HANZO_PQ_CRYPTO_SUITE")
+	env["SQL_ZAP_BACKEND_ADDR"] = "sql.svc:9652"
+	cfg, err = LoadConfigFromEnv(get, nil)
+	if err != nil || cfg.ZAPRequireClientCert {
+		t.Fatalf("standalone opt-out changed: %v", err)
+	}
+}

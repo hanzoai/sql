@@ -140,7 +140,7 @@ func BuildZAPServerTLSConfig(cfg Config) (*tls.Config, error) {
 	}
 	caMLDSA := true
 	if strings.TrimSpace(cfg.ZAPTLSCA) != "" {
-		pool, caPQ, err := loadCertPoolWithPQCheck(cfg.ZAPTLSCA)
+		pool, caPQ, err := loadCertPoolWithPQCheck(cfg.ZAPTLSCA, cfg.fleetPQ)
 		if err != nil {
 			return nil, fmt.Errorf("%w: load SQL_ZAP_TLS_CA: %v", ErrInvalidConfig, err)
 		}
@@ -159,6 +159,12 @@ func BuildZAPServerTLSConfig(cfg Config) (*tls.Config, error) {
 	if cfg.zapPurePQSet {
 		purePQ = cfg.ZAPPurePQ
 	} else if cfg.ZAPPurePQ {
+		purePQ = true
+	}
+	if cfg.fleetPQ {
+		if err := enforceFleetIdentity(base, true); err != nil {
+			return nil, fmt.Errorf("%w: ZAP: %w", ErrInvalidConfig, err)
+		}
 		purePQ = true
 	}
 	if purePQ {

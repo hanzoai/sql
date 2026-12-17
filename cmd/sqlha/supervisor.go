@@ -107,6 +107,7 @@ type Config struct {
 	HARequirePQ bool
 	HAPurePQ    bool
 	haPurePQSet bool
+	fleetPQ     bool
 
 	// Native Post-Quantum ZAP proxy/listener configuration (SQL_ZAP_*).
 	ZAPPQListen          string
@@ -242,6 +243,16 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		cfg.ZAPRequireClientCert = true
 	}
 
+	fleet, err := fleetPolicy(get)
+	if err != nil {
+		return Config{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if fleet {
+		cfg.fleetPQ = true
+		cfg.HARequirePQ, cfg.HAPurePQ = true, true
+		cfg.ZAPPurePQ, cfg.ZAPRequireClientCert = true, true
+	}
+
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -306,6 +317,9 @@ func (c Config) Validate() error {
 	if c.ZAPRequireClientCert && c.ZAPTLSCA == "" {
 		return fmt.Errorf("%w: SQL_ZAP_REQUIRE_CLIENT_CERT=true requires SQL_ZAP_TLS_CA", ErrInvalidConfig)
 	}
+	if c.fleetPQ && !fleetLoopbackBackend(c.ZAPBackendAddr) {
+		return fmt.Errorf("%w: fleet SQL_ZAP_BACKEND_ADDR requires a numeric loopback IP and port", ErrInvalidConfig)
+	}
 	if c.ZAPPQListen != "" {
 		if c.ZAPTLSCert == "" || c.ZAPTLSKey == "" {
 			return fmt.Errorf("%w: SQL_ZAP_PQ_LISTEN requires SQL_ZAP_TLS_CERT and SQL_ZAP_TLS_KEY (zero plaintext fallback)", ErrInvalidConfig)
@@ -346,7 +360,7 @@ func BuildKineConfig(cfg Config) (kine.Config, error) {
 			baseTLS.Certificates = []tls.Certificate{cert}
 		}
 		if cfg.HATLSCA != "" {
-			pool, caMLDSA, err := loadCertPoolWithPQCheck(cfg.HATLSCA)
+			pool, caMLDSA, err := loadCertPoolWithPQCheck(cfg.HATLSCA, cfg.fleetPQ)
 			if err != nil {
 				return kine.Config{}, fmt.Errorf("%w: load SQL_HA_TLS_CA: %v", ErrInvalidConfig, err)
 			}
@@ -368,6 +382,12 @@ func BuildKineConfig(cfg Config) (kine.Config, error) {
 		purePQ = true
 	}
 
+	if cfg.fleetPQ {
+		if err := enforceFleetIdentity(baseTLS, false); err != nil {
+			return kine.Config{}, fmt.Errorf("%w: Kine: %w", ErrInvalidConfig, err)
+		}
+		purePQ = true
+	}
 	if purePQ {
 		if baseTLS == nil {
 			return kine.Config{}, fmt.Errorf("%w: %w: SQL_HA_PURE_PQ=true requires SQL_HA_TLS_CA or SQL_HA_TLS_CERT/SQL_HA_TLS_KEY",
@@ -389,7 +409,7 @@ func BuildKineConfig(cfg Config) (kine.Config, error) {
 	}, nil
 }
 
-func loadCertPoolWithPQCheck(caPath string) (*x509.CertPool, bool, error) {
+func loadCertPoolWithPQCheck(caPath string, fleet bool) (*x509.CertPool, bool, error) {
 	pemBytes, err := os.ReadFile(caPath)
 	if err != nil {
 		return nil, false, err
@@ -398,7 +418,7 @@ func loadCertPoolWithPQCheck(caPath string) (*x509.CertPool, bool, error) {
 	if !pool.AppendCertsFromPEM(pemBytes) {
 		return nil, false, fmt.Errorf("no valid PEM certificates in %q", caPath)
 	}
-	allMLDSA, count, err := parseMLDSACAPEM(pemBytes)
+	allMLDSA, count, err := parseMLDSACAPEM(pemBytes, fleet)
 	if err != nil {
 		return nil, false, err
 	}
@@ -408,7 +428,7 @@ func loadCertPoolWithPQCheck(caPath string) (*x509.CertPool, bool, error) {
 	return pool, allMLDSA, nil
 }
 
-func parseMLDSACAPEM(pemBytes []byte) (allMLDSA bool, count int, err error) {
+func parseMLDSACAPEM(pemBytes []byte, fleet bool) (allMLDSA bool, count int, err error) {
 	allMLDSA = true
 	rest := pemBytes
 	for {
@@ -423,6 +443,9 @@ func parseMLDSACAPEM(pemBytes []byte) (allMLDSA bool, count int, err error) {
 		parsed, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
 			return false, count, err
+		}
+		if fleet && !fleetCert(parsed, true) {
+			return false, count, errors.New("fleet trust bundle requires ML-DSA-65/87 CAs")
 		}
 		count++
 		if !transport.IsPQCert(parsed) {
