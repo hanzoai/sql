@@ -7,11 +7,14 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,7 +22,9 @@ import (
 
 	"hanzo.ai/ha"
 	"hanzo.ai/ha/adapters"
+	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/lease"
+	"hanzo.ai/ha/quasarha"
 )
 
 const (
@@ -29,11 +34,11 @@ const (
 	defaultSQLPort        = 5432
 	defaultSQLDB          = "postgres"
 	defaultHAEndpoints    = "127.0.0.1:2379"
-	defaultHALeaseKey     = "/hanzo/ha/pg/writer"
 	defaultHAService      = "pg"
 	defaultHALeaseTTL     = 30 * time.Second
 	defaultHARenewEvery   = 5 * time.Second
 	defaultHAHealthAddr   = ":8008"
+	defaultZAPBackendAddr = "127.0.0.1:9652"
 	fencedAppNamePrefix   = "hanzo-sql-ha:"
 	sqlAlterReadOnlyOn    = "ALTER SYSTEM SET default_transaction_read_only = on"
 	sqlAlterReadOnlyOff   = "ALTER SYSTEM SET default_transaction_read_only = off"
@@ -43,6 +48,14 @@ const (
 	sqlControlTimelineID  = "SELECT timeline_id FROM pg_control_checkpoint()"
 	sqlShowSyncCommit     = "SHOW synchronous_commit"
 )
+
+func sqlDataPlane() adapters.DataPlaneSpec {
+	spec, ok := adapters.DataPlaneByName("sql")
+	if !ok {
+		panic("sqlha: canonical sql data plane missing from hanzo.ai/ha/adapters")
+	}
+	return spec
+}
 
 var (
 	// ErrPatroniRejected is returned whenever any PATRONI_* environment variable is present.
@@ -77,12 +90,27 @@ type Config struct {
 
 	HAEndpoints   []string
 	LeaseKey      string
+	Domain        quasarha.Domain
 	ServiceName   string
 	LeaseTTL      time.Duration
 	RenewInterval time.Duration
 	Takeover      bool
 	Durability    adapters.DurabilityMode
 	HealthAddr    string
+
+	// Kine Quasar coordination PQ-TLS configuration (SQL_HA_*).
+	HATLSCert   string
+	HATLSKey    string
+	HATLSCA     string
+	HARequirePQ bool
+
+	// Native Post-Quantum ZAP proxy/listener configuration (SQL_ZAP_*).
+	ZAPPQListen          string
+	ZAPBackendAddr       string
+	ZAPTLSCert           string
+	ZAPTLSKey            string
+	ZAPTLSCA             string
+	ZAPRequireClientCert bool
 }
 
 // LoadConfigFromEnv parses and validates Config from canonical Hanzo env vars.
@@ -98,6 +126,8 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		return strings.TrimSpace(lookup(k))
 	}
 
+	sqlPlane := sqlDataPlane()
+
 	cfg := Config{
 		NodeID:              get("SQL_NODE_ID"),
 		AdvertiseAddr:       get("SQL_ADVERTISE_ADDR"),
@@ -111,13 +141,22 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		ReplicationUser:     get("SQL_REPLICATION_USER"),
 		ReplicationPassword: get("SQL_REPLICATION_PASSWORD"),
 		HAEndpoints:         splitCSV(defaultIfEmpty(get("HANZO_HA_ENDPOINTS"), defaultHAEndpoints)),
-		LeaseKey:            defaultIfEmpty(get("HANZO_HA_LEASE_KEY"), defaultHALeaseKey),
+		LeaseKey:            defaultIfEmpty(get("HANZO_HA_LEASE_KEY"), sqlPlane.LeaseKey),
+		Domain:              sqlPlane.Domain,
 		ServiceName:         defaultIfEmpty(get("HANZO_HA_SERVICE"), defaultHAService),
 		LeaseTTL:            defaultHALeaseTTL,
 		RenewInterval:       defaultHARenewEvery,
 		Takeover:            false,
 		Durability:          adapters.FinancialSyncStrict,
 		HealthAddr:          defaultIfEmpty(get("HANZO_HA_HEALTH_ADDR"), defaultHAHealthAddr),
+		HATLSCert:           get("SQL_HA_TLS_CERT"),
+		HATLSKey:            get("SQL_HA_TLS_KEY"),
+		HATLSCA:             get("SQL_HA_TLS_CA"),
+		ZAPPQListen:         get("SQL_ZAP_PQ_LISTEN"),
+		ZAPBackendAddr:      defaultIfEmpty(get("SQL_ZAP_BACKEND_ADDR"), defaultZAPBackendAddr),
+		ZAPTLSCert:          get("SQL_ZAP_TLS_CERT"),
+		ZAPTLSKey:           get("SQL_ZAP_TLS_KEY"),
+		ZAPTLSCA:            get("SQL_ZAP_TLS_CA"),
 	}
 
 	if rawPort := get("SQL_PORT"); rawPort != "" {
@@ -159,6 +198,22 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 	}
 	if strings.EqualFold(cfg.HealthAddr, "off") || strings.EqualFold(cfg.HealthAddr, "none") {
 		cfg.HealthAddr = ""
+	}
+	if rawReqPQ := get("SQL_HA_REQUIRE_PQ"); rawReqPQ != "" {
+		b, err := parseBool(rawReqPQ)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: invalid SQL_HA_REQUIRE_PQ %q", ErrInvalidConfig, rawReqPQ)
+		}
+		cfg.HARequirePQ = b
+	}
+	if rawReqClient := get("SQL_ZAP_REQUIRE_CLIENT_CERT"); rawReqClient != "" {
+		b, err := parseBool(rawReqClient)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: invalid SQL_ZAP_REQUIRE_CLIENT_CERT %q", ErrInvalidConfig, rawReqClient)
+		}
+		cfg.ZAPRequireClientCert = b
+	} else if cfg.ZAPTLSCA != "" {
+		cfg.ZAPRequireClientCert = true
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -212,7 +267,76 @@ func (c Config) Validate() error {
 	if c.Durability != adapters.FinancialSyncStrict && c.Durability != adapters.StandardAsync {
 		return fmt.Errorf("%w: unsupported HANZO_HA_DURABILITY %q", ErrInvalidConfig, c.Durability)
 	}
+	if (c.HATLSCert != "") != (c.HATLSKey != "") {
+		return fmt.Errorf("%w: SQL_HA_TLS_CERT and SQL_HA_TLS_KEY must both be set", ErrInvalidConfig)
+	}
+	if c.HARequirePQ && c.HATLSCert == "" && c.HATLSCA == "" {
+		return fmt.Errorf("%w: %w: SQL_HA_REQUIRE_PQ=true requires SQL_HA_TLS_CA or SQL_HA_TLS_CERT/SQL_HA_TLS_KEY",
+			ErrInvalidConfig, kine.ErrPQConfigRequired)
+	}
+	if (c.ZAPTLSCert != "") != (c.ZAPTLSKey != "") {
+		return fmt.Errorf("%w: SQL_ZAP_TLS_CERT and SQL_ZAP_TLS_KEY must both be set", ErrInvalidConfig)
+	}
+	if c.ZAPRequireClientCert && c.ZAPTLSCA == "" {
+		return fmt.Errorf("%w: SQL_ZAP_REQUIRE_CLIENT_CERT=true requires SQL_ZAP_TLS_CA", ErrInvalidConfig)
+	}
+	if c.ZAPPQListen != "" {
+		if c.ZAPTLSCert == "" || c.ZAPTLSKey == "" {
+			return fmt.Errorf("%w: SQL_ZAP_PQ_LISTEN requires SQL_ZAP_TLS_CERT and SQL_ZAP_TLS_KEY (zero plaintext fallback)", ErrInvalidConfig)
+		}
+		if strings.TrimSpace(c.ZAPBackendAddr) == "" {
+			return fmt.Errorf("%w: SQL_ZAP_BACKEND_ADDR must not be empty when SQL_ZAP_PQ_LISTEN is set", ErrInvalidConfig)
+		}
+	}
 	return nil
+}
+
+// BuildKineConfig builds a kine.Config from Config, enforcing PQ-TLS (TLS 1.3 +
+// X25519MLKEM768) whenever TLS materials are provided and failing closed when
+// HARequirePQ is true without TLS cert/CA materials.
+func BuildKineConfig(cfg Config) (kine.Config, error) {
+	if (cfg.HATLSCert != "") != (cfg.HATLSKey != "") {
+		return kine.Config{}, fmt.Errorf("%w: SQL_HA_TLS_CERT and SQL_HA_TLS_KEY must both be set", ErrInvalidConfig)
+	}
+	var baseTLS *tls.Config
+	if cfg.HATLSCert != "" || cfg.HATLSCA != "" {
+		baseTLS = &tls.Config{}
+		if cfg.HATLSCert != "" {
+			cert, err := tls.LoadX509KeyPair(cfg.HATLSCert, cfg.HATLSKey)
+			if err != nil {
+				return kine.Config{}, fmt.Errorf("%w: load SQL_HA_TLS_CERT/KEY: %v", ErrInvalidConfig, err)
+			}
+			baseTLS.Certificates = []tls.Certificate{cert}
+		}
+		if cfg.HATLSCA != "" {
+			pool, err := loadCertPool(cfg.HATLSCA)
+			if err != nil {
+				return kine.Config{}, fmt.Errorf("%w: load SQL_HA_TLS_CA: %v", ErrInvalidConfig, err)
+			}
+			baseTLS.RootCAs = pool
+		}
+		baseTLS = kine.PQTLSConfig(baseTLS)
+	} else if cfg.HARequirePQ {
+		return kine.Config{}, fmt.Errorf("%w: %w: SQL_HA_REQUIRE_PQ=true requires SQL_HA_TLS_CA or SQL_HA_TLS_CERT/SQL_HA_TLS_KEY",
+			ErrInvalidConfig, kine.ErrPQConfigRequired)
+	}
+	return kine.Config{
+		Endpoints: cfg.HAEndpoints,
+		TLSConfig: baseTLS,
+		RequirePQ: cfg.HARequirePQ,
+	}, nil
+}
+
+func loadCertPool(caPath string) (*x509.CertPool, error) {
+	pemBytes, err := os.ReadFile(caPath)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("no valid PEM certificates in %q", caPath)
+	}
+	return pool, nil
 }
 
 // FencedAppName returns the PostgreSQL application_name stamped on supervisor admin connections
@@ -241,6 +365,7 @@ type CandidateProvider interface {
 // SupervisorStatus is a concurrency-safe snapshot of the supervisor's state.
 type SupervisorStatus struct {
 	NodeID           string                  `json:"node_id"`
+	Domain           quasarha.Domain         `json:"domain,omitempty"`
 	AdvertiseAddr    string                  `json:"advertise_addr"`
 	Role             Role                    `json:"role"`
 	WriteAuthorized  bool                    `json:"write_authorized"`
@@ -310,6 +435,9 @@ func NewSupervisor(
 	if proc == nil {
 		return nil, fmt.Errorf("%w: process controller is required", ErrInvalidConfig)
 	}
+	if cfg.Domain == "" {
+		cfg.Domain = sqlDataPlane().Domain
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -341,6 +469,7 @@ func (s *Supervisor) Status() SupervisorStatus {
 	defer s.mu.RUnlock()
 	st := SupervisorStatus{
 		NodeID:           s.cfg.NodeID,
+		Domain:           s.cfg.Domain,
 		AdvertiseAddr:    s.cfg.AdvertiseAddr,
 		Role:             s.role,
 		WriteAuthorized:  s.writeAuthorized,

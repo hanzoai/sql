@@ -38,21 +38,29 @@ func main() {
 		os.Exit(1)
 	}
 
+	kineCfg, err := BuildKineConfig(cfg)
+	if err != nil {
+		logger.Error("kine PQ-TLS configuration error", "err", err)
+		os.Exit(1)
+	}
+
 	logger.Info("starting hanzo-sql-ha supervisor (native Quasar consensus)",
 		"node", cfg.NodeID,
+		"domain", cfg.Domain,
 		"advertise", cfg.AdvertiseAddr,
 		"data_dir", cfg.DataDir,
 		"ha_endpoints", cfg.HAEndpoints,
+		"ha_require_pq", cfg.HARequirePQ,
+		"ha_tls", kineCfg.TLSConfig != nil,
 		"lease_key", cfg.LeaseKey,
 		"lease_ttl", cfg.LeaseTTL.String(),
 		"renew_interval", cfg.RenewInterval.String(),
 		"takeover", cfg.Takeover,
 		"durability", cfg.Durability,
+		"zap_pq_listen", cfg.ZAPPQListen,
 	)
 
-	store := kine.NewStore(kine.Config{
-		Endpoints: cfg.HAEndpoints,
-	})
+	store := kine.NewStore(kineCfg)
 	defer store.Close()
 
 	sqlExec := newSQLDBExecutor(cfg)
@@ -66,6 +74,34 @@ func main() {
 	if err != nil {
 		logger.Error("failed to initialize supervisor", "err", err)
 		os.Exit(1)
+	}
+
+	var zapProxy *PQZAPProxy
+	if cfg.ZAPPQListen != "" {
+		zapTLS, err := BuildZAPServerTLSConfig(cfg)
+		if err != nil {
+			logger.Error("PQ ZAP TLS configuration error", "err", err)
+			os.Exit(1)
+		}
+		zapProxy, err = NewPQZAPProxy(PQZAPConfig{
+			ListenAddr:  cfg.ZAPPQListen,
+			BackendAddr: cfg.ZAPBackendAddr,
+			TLSConfig:   zapTLS,
+			Authorizer:  sup,
+			Logger:      logger,
+		})
+		if err != nil {
+			logger.Error("failed to bind PQ ZAP listener", "err", err)
+			os.Exit(1)
+		}
+		zapProxy.Start()
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := zapProxy.Shutdown(shutCtx); err != nil {
+				logger.Warn("PQ ZAP proxy shutdown error", "err", err)
+			}
+		}()
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
