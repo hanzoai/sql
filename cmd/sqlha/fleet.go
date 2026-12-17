@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strings"
 )
@@ -44,6 +45,13 @@ func fleetPolicy(get func(string) string) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// The plaintext hop after ZAP termination must stay in this network namespace.
+// Parse an IP literal directly so this decision never depends on DNS.
+func fleetLoopbackBackend(raw string) bool {
+	ap, err := netip.ParseAddrPort(raw)
+	return err == nil && ap.Port() != 0 && ap.Addr().Zone() == "" && ap.Addr().IsLoopback()
 }
 
 // A 65 identity can carry an 87 issuer signature. Check both roles.

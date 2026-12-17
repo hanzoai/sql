@@ -317,6 +317,9 @@ func (c Config) Validate() error {
 	if c.ZAPRequireClientCert && c.ZAPTLSCA == "" {
 		return fmt.Errorf("%w: SQL_ZAP_REQUIRE_CLIENT_CERT=true requires SQL_ZAP_TLS_CA", ErrInvalidConfig)
 	}
+	if c.fleetPQ && !fleetLoopbackBackend(c.ZAPBackendAddr) {
+		return fmt.Errorf("%w: fleet SQL_ZAP_BACKEND_ADDR requires a numeric loopback IP and port", ErrInvalidConfig)
+	}
 	if c.ZAPPQListen != "" {
 		if c.ZAPTLSCert == "" || c.ZAPTLSKey == "" {
 			return fmt.Errorf("%w: SQL_ZAP_PQ_LISTEN requires SQL_ZAP_TLS_CERT and SQL_ZAP_TLS_KEY (zero plaintext fallback)", ErrInvalidConfig)

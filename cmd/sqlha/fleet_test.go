@@ -47,6 +47,21 @@ func TestFleetPolicy(t *testing.T) {
 	}
 }
 
+func TestFleetLoopbackBackend(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:9652", "127.0.0.2:10000", "[::1]:9652"} {
+		if !fleetLoopbackBackend(addr) {
+			t.Errorf("rejected loopback backend %q", addr)
+		}
+	}
+	for _, addr := range []string{"", ":9652", "localhost:9652", "sql.svc:9652", "10.0.0.1:9652",
+		"0.0.0.0:9652", "[::]:9652", "[fe80::1]:9652", "[::1%eth0]:9652", "[::ffff:10.0.0.1]:9652",
+		"127.0.0.1", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:sql"} {
+		if fleetLoopbackBackend(addr) {
+			t.Errorf("accepted unsafe backend %q", addr)
+		}
+	}
+}
+
 func TestFleetIdentityHandshake(t *testing.T) {
 	p := generateMLDSA65PKI(t)
 	other := generateMLDSA65PKI(t)
