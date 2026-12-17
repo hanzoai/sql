@@ -87,7 +87,8 @@ jobs:
             gosu postgres pg_ctl -D /tmp/pgdata -o "-c config_file=/etc/postgresql/postgresql.conf -c ssl=on -c ssl_cert_file=/tmp/tls/server.crt -c ssl_key_file=/tmp/tls/server.key -c ssl_min_protocol_version=TLSv1.3 -c ssl_groups=X25519MLKEM768:MLKEM1024:X25519" -w start
             psql -U hanzo -d postgres -Atc "SELECT version();"
             psql -U hanzo -d postgres -Atc "SHOW shared_preload_libraries; SHOW ssl_min_protocol_version; SHOW ssl_groups;"
-            psql -U hanzo -d postgres -c "CREATE EXTENSION vector; CREATE EXTENSION pg_cron; CREATE EXTENSION postgis; CREATE EXTENSION tsm_system_rows; CREATE EXTENSION documentdb_core; CREATE EXTENSION documentdb; CREATE EXTENSION zap_fdw;"
+            psql -U hanzo -d postgres -c "CREATE EXTENSION vector; CREATE EXTENSION pg_cron; CREATE EXTENSION postgis; CREATE EXTENSION tsm_system_rows; CREATE EXTENSION documentdb_core; CREATE EXTENSION documentdb;"
+            psql -U hanzo -d postgres -Atc "SHOW zap.enabled;" | grep -qx "on"
             psql "host=127.0.0.1 port=5432 user=hanzo dbname=postgres sslmode=require" -Atc "SELECT ssl, version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid();"
             openssl s_client -connect 127.0.0.1:5432 -starttls postgres -groups X25519MLKEM768 -brief </dev/null 2>&1 | tee /tmp/sclient.out
             grep -q "X25519MLKEM768" /tmp/sclient.out
