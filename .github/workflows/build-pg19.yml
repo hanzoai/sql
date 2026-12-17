@@ -56,6 +56,8 @@ jobs:
           tags: |
             ghcr.io/hanzoai/sql:${{ inputs.tag || '19.0.2' }}-${{ matrix.arch }}
             ghcr.io/hanzoai/sql:sha-${{ github.sha }}-${{ matrix.arch }}
+          secrets: |
+            gh_token=${{ secrets.GH_PAT }}
           cache-from: type=gha,scope=sql-pg19-trixie-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=sql-pg19-trixie-${{ matrix.arch }}
 

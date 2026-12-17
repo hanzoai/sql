@@ -4,7 +4,8 @@ ARG PG_MAJOR=19
 
 # Stage 1: Build native Go hanzo-sql-ha supervisor (backed by hanzo.ai/ha Quasar consensus)
 FROM golang:${GO_VERSION}-trixie AS sqlha-builder
-ENV GOTOOLCHAIN=auto
+ENV GOTOOLCHAIN=auto \
+    GOPRIVATE=github.com/luxfi/*,github.com/hanzoai/*,github.com/hanzo-inc/*,hanzo.ai/*,zap-proto.io/*
 WORKDIR /src/cmd/sqlha
 COPY cmd/sqlha/go.mod cmd/sqlha/go.sum ./
 RUN --mount=type=secret,id=GITHUB_TOKEN \
