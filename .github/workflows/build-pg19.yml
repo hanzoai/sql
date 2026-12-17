@@ -1,0 +1,119 @@
+name: Build PG19 Trixie Multi-Arch
+
+on:
+  push:
+    branches:
+      - main
+      - feat/pg19-trixie-pq-tls
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Image tag to publish (default 19.0.2)
+        required: false
+        default: "19.0.2"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ secrets.GHCR_USER || github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (${{ matrix.arch }})
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
+          tags: |
+            ghcr.io/hanzoai/sql:${{ inputs.tag || '19.0.2' }}-${{ matrix.arch }}
+            ghcr.io/hanzoai/sql:sha-${{ github.sha }}-${{ matrix.arch }}
+          secrets: |
+            gh_token=${{ secrets.GH_PAT }}
+          cache-from: type=gha,scope=sql-pg19-trixie-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=sql-pg19-trixie-${{ matrix.arch }}
+
+      - name: Smoke-test PG19 GA + extensions + OpenSSL 3.5+ ML-KEM (${{ matrix.arch }})
+        run: |
+          IMG="ghcr.io/hanzoai/sql:sha-${{ github.sha }}-${{ matrix.arch }}"
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            docker pull "$IMG"
+          fi
+          docker run --rm --entrypoint /bin/bash "$IMG" -ec '
+            set -euo pipefail
+            echo "=== VERSION ==="
+            /usr/local/bin/sqld --version
+            /usr/local/bin/sqld --version | grep -Eq "\(PostgreSQL\) 19\.[0-9]"
+            ! /usr/local/bin/sqld --version | grep -qi "beta"
+            echo "=== OPENSSL ==="
+            openssl version
+            openssl list -kem-algorithms | grep -q "X25519MLKEM768"
+            openssl list -kem-algorithms | grep -q "MLKEM1024"
+            echo "=== LIVE SQLD BOOT + EXTENSIONS + PQ TLS ==="
+            mkdir -p /tmp/pgdata /tmp/tls
+            chown -R postgres:postgres /tmp/pgdata /tmp/tls
+            openssl req -x509 -newkey rsa:3072 -nodes -keyout /tmp/tls/server.key -out /tmp/tls/server.crt -days 1 -subj "/CN=localhost"
+            chown postgres:postgres /tmp/tls/server.key /tmp/tls/server.crt
+            chmod 600 /tmp/tls/server.key
+            gosu postgres initdb -D /tmp/pgdata --username=hanzo --encoding=UTF8 --locale=C.UTF-8 >/dev/null
+            gosu postgres pg_ctl -D /tmp/pgdata -o "-c config_file=/etc/postgresql/postgresql.conf -c ssl=on -c ssl_cert_file=/tmp/tls/server.crt -c ssl_key_file=/tmp/tls/server.key -c ssl_min_protocol_version=TLSv1.3 -c ssl_groups=X25519MLKEM768:MLKEM1024:X25519" -w start
+            psql -U hanzo -d postgres -Atc "SELECT version();"
+            psql -U hanzo -d postgres -Atc "SHOW shared_preload_libraries; SHOW ssl_min_protocol_version; SHOW ssl_groups;"
+            psql -U hanzo -d postgres -c "CREATE EXTENSION vector; CREATE EXTENSION pg_cron; CREATE EXTENSION postgis; CREATE EXTENSION tsm_system_rows; CREATE EXTENSION documentdb_core; CREATE EXTENSION documentdb;"
+            psql -U hanzo -d postgres -Atc "SHOW zap.enabled;" | grep -qx "on"
+            psql "host=127.0.0.1 port=5432 user=hanzo dbname=postgres sslmode=require" -Atc "SELECT ssl, version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid();"
+            openssl s_client -connect 127.0.0.1:5432 -starttls postgres -groups X25519MLKEM768 -brief </dev/null 2>&1 | tee /tmp/sclient.out
+            grep -q "X25519MLKEM768" /tmp/sclient.out
+            gosu postgres pg_ctl -D /tmp/pgdata -m fast -w stop
+          '
+
+  merge:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ secrets.GHCR_USER || github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch OCI manifest index
+        run: |
+          TAG="${{ inputs.tag || '19.0.2' }}"
+          SHORT="${GITHUB_SHA::7}"
+          docker buildx imagetools create \
+            -t "ghcr.io/hanzoai/sql:${TAG}" \
+            -t "ghcr.io/hanzoai/sql:sha-${SHORT}" \
+            "ghcr.io/hanzoai/sql:sha-${GITHUB_SHA}-amd64" \
+            "ghcr.io/hanzoai/sql:sha-${GITHUB_SHA}-arm64"
+          docker buildx imagetools inspect "ghcr.io/hanzoai/sql:${TAG}"

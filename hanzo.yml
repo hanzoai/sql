@@ -1,12 +1,6 @@
-# ghcr.io/hanzoai/sql — 100% source-built Hanzo SQL (PostgreSQL 19 C source fork
-# compiled directly from this repository on debian:bookworm-slim, with ZERO
-# upstream `FROM postgres:*` image and ZERO `postgresql-*` apt packages).
-#
-# The Dockerfile compiles `sqld` (`/usr/lib/hanzo-sql/bin/postgres`), built-in
-# contrib modules, `contrib/zap_fdw`, `contrib/hanzo_iam`, PostGIS, pgvector,
-# pg_cron, pg_documentdb, and the native Go `hanzo-sql-ha` Quasar HA supervisor,
-# and bakes `conf/postgresql.conf`, `docker-entrypoint-initdb.d/`, `bin/reconcile`,
-# and our self-contained `entrypoint.sh`.
+# ghcr.io/hanzoai/sql — GA PostgreSQL 19 on Debian 13 (trixie, OpenSSL 3.5+
+# native FIPS 203 ML-KEM) with PostGIS, pgvector, pg_cron, pg_documentdb,
+# zap_fdw, hanzo_iam, and native Go hanzo-sql-ha Quasar HA supervisor.
 #
 # version: is required here and cannot be derived by imgver from this C tree.
 # imgver takes max(declared, published) + a patch, so the series advances from here.
