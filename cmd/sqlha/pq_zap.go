@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -37,10 +38,13 @@ type WriteAuthorizer interface {
 }
 
 // PQZAPConfig configures the strict Post-Quantum ZAP proxy listener.
+// When PurePQ is true (or all configured server certificates are FIPS 204 ML-DSA),
+// the proxy enforces 100% pure post-quantum TLS 1.3 (MLKEM1024 + ML-DSA).
 type PQZAPConfig struct {
 	ListenAddr         string
 	BackendAddr        string
 	TLSConfig          *tls.Config
+	PurePQ             bool
 	Authorizer         WriteAuthorizer
 	HandshakeTimeout   time.Duration
 	DialTimeout        time.Duration
@@ -48,9 +52,77 @@ type PQZAPConfig struct {
 	Logger             *slog.Logger
 }
 
-// BuildZAPServerTLSConfig builds a strict Post-Quantum server *tls.Config
-// (TLS 1.3 + X25519MLKEM768 only) from SQL_ZAP_TLS_* paths. It fails closed if
-// cert/key are missing or invalid — zero plaintext fallback.
+func certChainIsMLDSA(cert *tls.Certificate) (bool, error) {
+	if cert == nil {
+		return false, fmt.Errorf("%w: nil certificate", transport.ErrPurePQRequired)
+	}
+	if len(cert.Certificate) > 0 {
+		for i, der := range cert.Certificate {
+			parsed, err := x509.ParseCertificate(der)
+			if err != nil {
+				return false, fmt.Errorf("%w: parse certificate[%d]: %v", transport.ErrPurePQRequired, i, err)
+			}
+			if !transport.IsPQCert(parsed) {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	if cert.Leaf != nil {
+		return transport.IsPQCert(cert.Leaf), nil
+	}
+	return false, fmt.Errorf("%w: empty certificate", transport.ErrPurePQRequired)
+}
+
+func isMLDSATLSConfig(cfg *tls.Config) bool {
+	if cfg == nil || len(cfg.Certificates) == 0 {
+		return false
+	}
+	for i := range cfg.Certificates {
+		ok, err := certChainIsMLDSA(&cfg.Certificates[i])
+		if err != nil || !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyPurePQStaticCerts(cfg *tls.Config) error {
+	if cfg == nil {
+		return nil
+	}
+	for i := range cfg.Certificates {
+		ok, err := certChainIsMLDSA(&cfg.Certificates[i])
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("%w: configured certificate[%d] is not FIPS 204 ML-DSA", transport.ErrPurePQRequired, i)
+		}
+	}
+	return nil
+}
+
+func verifyProxyTLSState(st *tls.ConnectionState, purePQ bool, clientAuth tls.ClientAuthType) error {
+	if !purePQ {
+		return transport.VerifyPQTLSState(st)
+	}
+	if clientAuth >= tls.RequireAnyClientCert || len(st.PeerCertificates) > 0 {
+		return transport.VerifyPurePQTLSState(st)
+	}
+	if st.Version != tls.VersionTLS13 {
+		return fmt.Errorf("%w: negotiated TLS version 0x%04x, want TLS 1.3", transport.ErrPurePQRequired, st.Version)
+	}
+	if st.CurveID != tls.MLKEM1024 {
+		return fmt.Errorf("%w: negotiated curve %v, want MLKEM1024", transport.ErrPurePQRequired, st.CurveID)
+	}
+	return nil
+}
+
+// BuildZAPServerTLSConfig builds a strict Post-Quantum server *tls.Config from
+// SQL_ZAP_TLS_* paths. When SQL_ZAP_PURE_PQ=true or all loaded certificates are
+// FIPS 204 ML-DSA, it returns transport.PurePQTLSConfig (TLS 1.3 + MLKEM1024 +
+// ML-DSA). Fails closed if cert/key are missing or invalid — zero plaintext fallback.
 func BuildZAPServerTLSConfig(cfg Config) (*tls.Config, error) {
 	if strings.TrimSpace(cfg.ZAPTLSCert) == "" || strings.TrimSpace(cfg.ZAPTLSKey) == "" {
 		return nil, fmt.Errorf("%w: SQL_ZAP_TLS_CERT and SQL_ZAP_TLS_KEY are required for PQ ZAP listener", ErrInvalidConfig)
@@ -59,14 +131,20 @@ func BuildZAPServerTLSConfig(cfg Config) (*tls.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: load SQL_ZAP_TLS_CERT/KEY: %v", ErrInvalidConfig, err)
 	}
+	certMLDSA, err := certChainIsMLDSA(&cert)
+	if err != nil {
+		return nil, fmt.Errorf("%w: inspect SQL_ZAP_TLS_CERT: %v", ErrInvalidConfig, err)
+	}
 	base := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 	}
+	caMLDSA := true
 	if strings.TrimSpace(cfg.ZAPTLSCA) != "" {
-		pool, err := loadCertPool(cfg.ZAPTLSCA)
+		pool, caPQ, err := loadCertPoolWithPQCheck(cfg.ZAPTLSCA)
 		if err != nil {
 			return nil, fmt.Errorf("%w: load SQL_ZAP_TLS_CA: %v", ErrInvalidConfig, err)
 		}
+		caMLDSA = caPQ
 		base.ClientCAs = pool
 		if cfg.ZAPRequireClientCert {
 			base.ClientAuth = tls.RequireAndVerifyClientCert
@@ -76,17 +154,36 @@ func BuildZAPServerTLSConfig(cfg Config) (*tls.Config, error) {
 	} else if cfg.ZAPRequireClientCert {
 		return nil, fmt.Errorf("%w: SQL_ZAP_REQUIRE_CLIENT_CERT=true requires SQL_ZAP_TLS_CA", ErrInvalidConfig)
 	}
+
+	purePQ := certMLDSA && caMLDSA
+	if cfg.zapPurePQSet {
+		purePQ = cfg.ZAPPurePQ
+	} else if cfg.ZAPPurePQ {
+		purePQ = true
+	}
+	if purePQ {
+		if !certMLDSA {
+			return nil, fmt.Errorf("%w: %w: SQL_ZAP_TLS_CERT is not FIPS 204 ML-DSA", ErrInvalidConfig, transport.ErrPurePQRequired)
+		}
+		if strings.TrimSpace(cfg.ZAPTLSCA) != "" && !caMLDSA {
+			return nil, fmt.Errorf("%w: %w: SQL_ZAP_TLS_CA contains non-ML-DSA certificate", ErrInvalidConfig, transport.ErrPurePQRequired)
+		}
+		return transport.PurePQTLSConfig(base), nil
+	}
 	return transport.PQTLSConfig(base), nil
 }
 
-// PQZAPProxy terminates strict Post-Quantum ZAP TLS (TLS 1.3 + X25519MLKEM768
-// via zap-proto.io/go/transport.WrapPQListener), enforces Quasar write-fencing
-// fail-closed, and proxies full-duplex ZAP frames to the local loopback zap_fdw
-// listener.
+// PQZAPProxy terminates strict Post-Quantum ZAP TLS (Pure-PQ TLS 1.3 +
+// MLKEM1024 + ML-DSA via zap-proto.io/go/transport.WrapPurePQListener, or
+// MLKEM1024/X25519MLKEM768 via transport.WrapPQListener), enforces Quasar
+// write-fencing fail-closed, and proxies full-duplex ZAP frames to the local
+// loopback zap_fdw listener.
 type PQZAPProxy struct {
-	cfg    PQZAPConfig
-	ln     net.Listener
-	logger *slog.Logger
+	cfg        PQZAPConfig
+	ln         net.Listener
+	purePQ     bool
+	clientAuth tls.ClientAuthType
+	logger     *slog.Logger
 
 	startOnce sync.Once
 	stopOnce  sync.Once
@@ -99,9 +196,9 @@ type PQZAPProxy struct {
 	active  map[net.Conn]struct{}
 }
 
-// NewPQZAPProxy binds the TCP listener and wraps it with transport.WrapPQListener
-// pinned strictly to TLS 1.3 + X25519MLKEM768. Fails fast if TLS materials or
-// write authorizer are missing — zero plaintext fallback.
+// NewPQZAPProxy binds the TCP listener and wraps it with transport.WrapPurePQListener
+// (when PurePQ is enabled or ML-DSA certs are configured) or transport.WrapPQListener.
+// Fails fast if TLS materials or write authorizer are missing — zero plaintext fallback.
 func NewPQZAPProxy(cfg PQZAPConfig) (*PQZAPProxy, error) {
 	if strings.TrimSpace(cfg.ListenAddr) == "" {
 		return nil, fmt.Errorf("%w: PQ ZAP listen address is required", ErrInvalidConfig)
@@ -129,6 +226,19 @@ func NewPQZAPProxy(cfg PQZAPConfig) (*PQZAPProxy, error) {
 		logger = slog.Default()
 	}
 
+	purePQ := cfg.PurePQ
+	if !purePQ {
+		if (len(cfg.TLSConfig.CurvePreferences) == 1 && cfg.TLSConfig.CurvePreferences[0] == tls.MLKEM1024) ||
+			(len(cfg.TLSConfig.CurvePreferences) == 0 && isMLDSATLSConfig(cfg.TLSConfig)) {
+			purePQ = true
+		}
+	}
+	if purePQ {
+		if err := verifyPurePQStaticCerts(cfg.TLSConfig); err != nil {
+			return nil, fmt.Errorf("sqlha: %w", err)
+		}
+	}
+
 	tlsCfg := cfg.TLSConfig.Clone()
 	prevVerify := tlsCfg.VerifyConnection
 	auth := cfg.Authorizer
@@ -147,13 +257,28 @@ func NewPQZAPProxy(cfg PQZAPConfig) (*PQZAPProxy, error) {
 		return nil, fmt.Errorf("sqlha: listen PQ ZAP %s: %w", cfg.ListenAddr, err)
 	}
 
+	var wrappedLn net.Listener
+	if purePQ {
+		wrappedLn = transport.WrapPurePQListener(rawLn, tlsCfg)
+	} else {
+		wrappedLn = transport.WrapPQListener(rawLn, tlsCfg)
+	}
+
 	return &PQZAPProxy{
-		cfg:    cfg,
-		ln:     transport.WrapPQListener(rawLn, tlsCfg),
-		logger: logger,
-		stopCh: make(chan struct{}),
-		active: make(map[net.Conn]struct{}),
+		cfg:        cfg,
+		ln:         wrappedLn,
+		purePQ:     purePQ,
+		clientAuth: cfg.TLSConfig.ClientAuth,
+		logger:     logger,
+		stopCh:     make(chan struct{}),
+		active:     make(map[net.Conn]struct{}),
 	}, nil
+}
+
+// PurePQ reports whether the proxy enforces 100% pure post-quantum TLS 1.3
+// (MLKEM1024 + ML-DSA certificates).
+func (p *PQZAPProxy) PurePQ() bool {
+	return p.purePQ
 }
 
 // Addr returns the bound listener address (useful when listening on ":0").
@@ -164,7 +289,13 @@ func (p *PQZAPProxy) Addr() net.Addr {
 // Start begins accepting PQ ZAP connections and watching Quasar write-fencing state.
 func (p *PQZAPProxy) Start() {
 	p.startOnce.Do(func() {
-		p.logger.Info("serving strict PQ ZAP proxy (TLS 1.3 + X25519MLKEM768)",
+		mode := "TLS 1.3 + MLKEM1024/X25519MLKEM768"
+		if p.purePQ {
+			mode = "Pure-PQ TLS 1.3 + MLKEM1024 + ML-DSA"
+		}
+		p.logger.Info("serving strict PQ ZAP proxy",
+			"mode", mode,
+			"pure_pq", p.purePQ,
 			"listen", p.ln.Addr().String(),
 			"backend", p.cfg.BackendAddr,
 		)
@@ -290,9 +421,9 @@ func (p *PQZAPProxy) handleConn(conn net.Conn) {
 
 	// Explicit post-handshake PQ verification on every accepted connection.
 	st := tc.ConnectionState()
-	if err := transport.VerifyPQTLSState(&st); err != nil {
+	if err := verifyProxyTLSState(&st, p.purePQ, p.clientAuth); err != nil {
 		p.logger.Warn("rejected ZAP connection failing PQ TLS verification",
-			"remote", conn.RemoteAddr().String(), "err", err)
+			"remote", conn.RemoteAddr().String(), "pure_pq", p.purePQ, "err", err)
 		return
 	}
 

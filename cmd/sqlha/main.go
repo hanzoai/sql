@@ -50,7 +50,8 @@ func main() {
 		"advertise", cfg.AdvertiseAddr,
 		"data_dir", cfg.DataDir,
 		"ha_endpoints", cfg.HAEndpoints,
-		"ha_require_pq", cfg.HARequirePQ,
+		"ha_require_pq", kineCfg.RequirePQ,
+		"ha_pure_pq", kineCfg.PurePQ,
 		"ha_tls", kineCfg.TLSConfig != nil,
 		"lease_key", cfg.LeaseKey,
 		"lease_ttl", cfg.LeaseTTL.String(),
@@ -58,6 +59,7 @@ func main() {
 		"takeover", cfg.Takeover,
 		"durability", cfg.Durability,
 		"zap_pq_listen", cfg.ZAPPQListen,
+		"zap_pure_pq", cfg.ZAPPurePQ,
 	)
 
 	store := kine.NewStore(kineCfg)
@@ -87,6 +89,7 @@ func main() {
 			ListenAddr:  cfg.ZAPPQListen,
 			BackendAddr: cfg.ZAPBackendAddr,
 			TLSConfig:   zapTLS,
+			PurePQ:      cfg.ZAPPurePQ,
 			Authorizer:  sup,
 			Logger:      logger,
 		})
