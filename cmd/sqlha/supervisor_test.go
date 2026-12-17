@@ -62,20 +62,20 @@ func (mockSQLResult) RowsAffected() (int64, error) { return 1, nil }
 
 // mockSQLExecutor models PostgreSQL fence table, read-only GUC, recovery state, LSN, and backend termination.
 type mockSQLExecutor struct {
-	mu                 sync.Mutex
-	readOnly           bool
-	inRecovery         bool
-	replayLSN          string
-	timelineID         uint32
-	syncCommit         string
-	fenceTableCreated  bool
-	fenceEpoch         uint64
-	fenceOwner         string
-	terminatedCount    int
-	terminateCalls     int
-	reloadCalls        int
-	execLog            []string
-	lastFencedAppName  string
+	mu                sync.Mutex
+	readOnly          bool
+	inRecovery        bool
+	replayLSN         string
+	timelineID        uint32
+	syncCommit        string
+	fenceTableCreated bool
+	fenceEpoch        uint64
+	fenceOwner        string
+	terminatedCount   int
+	terminateCalls    int
+	reloadCalls       int
+	execLog           []string
+	lastFencedAppName string
 }
 
 func newMockSQL(inRecovery bool, lsn string) *mockSQLExecutor {
@@ -153,17 +153,17 @@ func (m *mockSQLExecutor) QueryRowContext(_ context.Context, query string, args 
 
 // mockProcessController records lifecycle events and enforces ordering checks.
 type mockProcessController struct {
-	mu               sync.Mutex
-	running          bool
-	standbySignal    bool
-	primaryConnInfo  string
-	rewindConnInfo   string
-	events           []string
-	promoteCalls     int
-	rewindCalls      int
-	startCalls       int
-	stopCalls        int
-	onPromote        func()
+	mu              sync.Mutex
+	running         bool
+	standbySignal   bool
+	primaryConnInfo string
+	rewindConnInfo  string
+	events          []string
+	promoteCalls    int
+	rewindCalls     int
+	startCalls      int
+	stopCalls       int
+	onPromote       func()
 }
 
 func (p *mockProcessController) Start(_ context.Context) error {
@@ -844,8 +844,10 @@ func TestCanonicalSQLDataPlaneAndPQKineFailClosed(t *testing.T) {
 	if kineCfg.TLSConfig.MinVersion != tls.VersionTLS13 {
 		t.Fatalf("expected TLS 1.3 MinVersion, got 0x%04x", kineCfg.TLSConfig.MinVersion)
 	}
-	if len(kineCfg.TLSConfig.CurvePreferences) != 1 || kineCfg.TLSConfig.CurvePreferences[0] != tls.X25519MLKEM768 {
-		t.Fatalf("expected CurvePreferences=[X25519MLKEM768], got %v", kineCfg.TLSConfig.CurvePreferences)
+	if len(kineCfg.TLSConfig.CurvePreferences) != 2 ||
+		kineCfg.TLSConfig.CurvePreferences[0] != tls.MLKEM1024 ||
+		kineCfg.TLSConfig.CurvePreferences[1] != tls.X25519MLKEM768 {
+		t.Fatalf("expected CurvePreferences=[MLKEM1024 X25519MLKEM768], got %v", kineCfg.TLSConfig.CurvePreferences)
 	}
 	if len(kineCfg.TLSConfig.Certificates) != 1 || kineCfg.TLSConfig.RootCAs == nil {
 		t.Fatalf("expected client certificate and RootCAs loaded on kine TLSConfig")
@@ -854,7 +856,10 @@ func TestCanonicalSQLDataPlaneAndPQKineFailClosed(t *testing.T) {
 	pqStore := kine.NewStore(kineCfg)
 	defer pqStore.Close()
 	gotTLS := pqStore.TLSConfig()
-	if gotTLS == nil || gotTLS.MinVersion != tls.VersionTLS13 || len(gotTLS.CurvePreferences) != 1 || gotTLS.CurvePreferences[0] != tls.X25519MLKEM768 {
+	if gotTLS == nil || gotTLS.MinVersion != tls.VersionTLS13 ||
+		len(gotTLS.CurvePreferences) != 2 ||
+		gotTLS.CurvePreferences[0] != tls.MLKEM1024 ||
+		gotTLS.CurvePreferences[1] != tls.X25519MLKEM768 {
 		t.Fatalf("unexpected kine.Store PQ TLSConfig: %+v", gotTLS)
 	}
 }

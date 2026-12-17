@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -26,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/lease"
 	"zap-proto.io/go/transport"
 )
@@ -302,9 +304,9 @@ func TestPQZAPProxyPrimaryPositiveAndGracefulDrain(t *testing.T) {
 		_ = conn.Close()
 		t.Fatalf("VerifyPQTLSState failed: %v", err)
 	}
-	if st.Version != tls.VersionTLS13 || st.CurveID != tls.X25519MLKEM768 {
+	if st.Version != tls.VersionTLS13 || (st.CurveID != tls.MLKEM1024 && st.CurveID != tls.X25519MLKEM768) {
 		_ = conn.Close()
-		t.Fatalf("expected TLS 1.3 + X25519MLKEM768, got version=0x%04x curve=%v", st.Version, st.CurveID)
+		t.Fatalf("expected TLS 1.3 + MLKEM1024/X25519MLKEM768, got version=0x%04x curve=%v", st.Version, st.CurveID)
 	}
 
 	// Round-trip ZAP frame payload cleanly through proxy to loopback backend.
@@ -521,5 +523,347 @@ func TestPQZAPProxyRejectsStandbyAndDemotedSupervisor(t *testing.T) {
 			t.Fatalf("FENCING VIOLATION: demoted SQL node served ZAP traffic")
 		}
 		_ = conn.Close()
+	}
+}
+
+type testMLDSA65PKI struct {
+	caCertPath     string
+	serverCertPath string
+	serverKeyPath  string
+	clientCertPath string
+	clientKeyPath  string
+	rootPool       *x509.CertPool
+	caCert         *x509.Certificate
+	caKey          *mldsa.PrivateKey
+	serverCert     tls.Certificate
+	clientCert     tls.Certificate
+}
+
+func generateMLDSA65PKI(t *testing.T) testMLDSA65PKI {
+	t.Helper()
+	dir := t.TempDir()
+
+	caKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey(CA): %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "hanzo-sql-pure-pq-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate(ML-DSA-65 CA): %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("ParseCertificate(CA): %v", err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caPath := filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatalf("write ca.crt: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(caCert)
+
+	writeLeaf := func(name string, serial int64, extUsage x509.ExtKeyUsage) (string, string, tls.Certificate) {
+		key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+		if err != nil {
+			t.Fatalf("mldsa.GenerateKey(%s): %v", name, err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: name},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{extUsage},
+			DNSNames:     []string{"localhost"},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, key.Public(), caKey)
+		if err != nil {
+			t.Fatalf("CreateCertificate(%s): %v", name, err)
+		}
+		keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+		if err != nil {
+			t.Fatalf("MarshalPKCS8PrivateKey(%s): %v", name, err)
+		}
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+		cp := filepath.Join(dir, name+".crt")
+		kp := filepath.Join(dir, name+".key")
+		if err := os.WriteFile(cp, certPEM, 0o600); err != nil {
+			t.Fatalf("write %s.crt: %v", name, err)
+		}
+		if err := os.WriteFile(kp, keyPEM, 0o600); err != nil {
+			t.Fatalf("write %s.key: %v", name, err)
+		}
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			t.Fatalf("tls.X509KeyPair(%s): %v", name, err)
+		}
+		return cp, kp, pair
+	}
+
+	srvCertPath, srvKeyPath, srvCert := writeLeaf("server", 2, x509.ExtKeyUsageServerAuth)
+	cliCertPath, cliKeyPath, cliCert := writeLeaf("client", 3, x509.ExtKeyUsageClientAuth)
+
+	return testMLDSA65PKI{
+		caCertPath:     caPath,
+		serverCertPath: srvCertPath,
+		serverKeyPath:  srvKeyPath,
+		clientCertPath: cliCertPath,
+		clientKeyPath:  cliKeyPath,
+		rootPool:       pool,
+		caCert:         caCert,
+		caKey:          caKey,
+		serverCert:     srvCert,
+		clientCert:     cliCert,
+	}
+}
+
+func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndKine(t *testing.T) {
+	ctx := context.Background()
+	pki := generateMLDSA65PKI(t)
+	ecdsaPKI := generateTestPKI(t)
+	backendAddr, stopBackend := startLoopbackZAPEchoBackend(t)
+	defer stopBackend()
+
+	// Real Supervisor bootstrapped to RolePrimary + WriteAuthorized=true.
+	store := lease.NewMemoryStore("quasar-pure-pq")
+	now := time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)
+	sup, err := NewSupervisor(baseTestConfig("sql-pure-0", "10.0.0.10:5432"), store, newMockSQL(false, "0/0"), &mockProcessController{}, SupervisorOptions{
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewSupervisor: %v", err)
+	}
+	if err := sup.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce primary bootstrap: %v", err)
+	}
+
+	// 1. Auto-detect Pure-PQ on ML-DSA-65 certs (even without SQL_ZAP_PURE_PQ / SQL_HA_PURE_PQ set).
+	env := map[string]string{
+		"SQL_NODE_ID":          "sql-pure-0",
+		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
+		"SQL_USER":             "hanzo",
+		"SQL_REPLICATION_USER": "replicator",
+		"SQL_ZAP_PQ_LISTEN":    "127.0.0.1:0",
+		"SQL_ZAP_BACKEND_ADDR": backendAddr,
+		"SQL_ZAP_TLS_CERT":     pki.serverCertPath,
+		"SQL_ZAP_TLS_KEY":      pki.serverKeyPath,
+		"SQL_ZAP_TLS_CA":       pki.caCertPath,
+		"SQL_HA_TLS_CA":        pki.caCertPath,
+		"SQL_HA_TLS_CERT":      pki.clientCertPath,
+		"SQL_HA_TLS_KEY":       pki.clientKeyPath,
+	}
+	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil)
+	if err != nil {
+		t.Fatalf("LoadConfigFromEnv(ML-DSA auto): %v", err)
+	}
+	serverTLS, err := BuildZAPServerTLSConfig(cfg)
+	if err != nil {
+		t.Fatalf("BuildZAPServerTLSConfig(ML-DSA auto): %v", err)
+	}
+	proxy, err := NewPQZAPProxy(PQZAPConfig{
+		ListenAddr:  "127.0.0.1:0",
+		BackendAddr: backendAddr,
+		TLSConfig:   serverTLS,
+		Authorizer:  sup,
+	})
+	if err != nil {
+		t.Fatalf("NewPQZAPProxy(PurePQ): %v", err)
+	}
+	if !proxy.PurePQ() {
+		t.Fatal("expected proxy.PurePQ() == true for ML-DSA-65 certs")
+	}
+	proxy.Start()
+	defer proxy.Close()
+
+	// 2. POSITIVE: Pure-PQ mTLS (TLS 1.3 + MLKEM1024 + ML-DSA-65) succeeds concurrently under -race.
+	clientPureTLS := transport.PurePQTLSConfig(&tls.Config{
+		ServerName:   "localhost",
+		RootCAs:      pki.rootPool,
+		Certificates: []tls.Certificate{pki.clientCert},
+	})
+	const concurrency = 4
+	var wg sync.WaitGroup
+	wg.Add(concurrency)
+	for i := range concurrency {
+		go func(idx int) {
+			defer wg.Done()
+			conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", proxy.Addr().String(), clientPureTLS)
+			if err != nil {
+				t.Errorf("worker %d: Pure-PQ mTLS dial failed: %v", idx, err)
+				return
+			}
+			defer conn.Close()
+			st := conn.ConnectionState()
+			if err := transport.VerifyPurePQTLSState(&st); err != nil {
+				t.Errorf("worker %d: VerifyPurePQTLSState failed: %v", idx, err)
+				return
+			}
+			if st.Version != tls.VersionTLS13 || st.CurveID != tls.MLKEM1024 {
+				t.Errorf("worker %d: got TLS 0x%x / %v, want TLS 1.3 + MLKEM1024", idx, st.Version, st.CurveID)
+				return
+			}
+			if len(st.PeerCertificates) == 0 || st.PeerCertificates[0].PublicKeyAlgorithm != x509.MLDSA {
+				t.Errorf("worker %d: expected x509.MLDSA server cert", idx)
+				return
+			}
+			want := []byte("ZAP\x00/pure-pq:SELECT 1")
+			got, err := roundTripZAPFrame(conn, want)
+			if err != nil {
+				t.Errorf("worker %d: roundTripZAPFrame: %v", idx, err)
+				return
+			}
+			if !bytes.Equal(got, want) {
+				t.Errorf("worker %d: got %q, want %q", idx, got, want)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// 3. NEGATIVE: Pure-PQ proxy MUST REJECT P-256, X25519, and hybrid X25519MLKEM768 KEMs.
+	for _, tc := range []struct {
+		name  string
+		curve tls.CurveID
+	}{
+		{"CurveP256", tls.CurveP256},
+		{"X25519", tls.X25519},
+		{"X25519MLKEM768", tls.X25519MLKEM768},
+	} {
+		t.Run("RejectKEM_"+tc.name, func(t *testing.T) {
+			badKEM := &tls.Config{
+				MinVersion:       tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tc.curve},
+				ServerName:       "localhost",
+				RootCAs:          pki.rootPool,
+				Certificates:     []tls.Certificate{pki.clientCert},
+			}
+			if conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", proxy.Addr().String(), badKEM); err == nil {
+				_ = conn.SetDeadline(time.Now().Add(time.Second))
+				if _, rerr := roundTripZAPFrame(conn, []byte("should-fail")); rerr == nil {
+					_ = conn.Close()
+					t.Fatalf("Pure-PQ proxy accepted disallowed KEM %s", tc.name)
+				}
+				_ = conn.Close()
+			}
+		})
+	}
+
+	// 4. NEGATIVE: Pure-PQ mTLS proxy MUST REJECT ECDSA P-256 client cert even when signed by trusted CA & over MLKEM1024!
+	ecdsaCliKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	ecdsaCliDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(99),
+		Subject:      pkix.Name{CommonName: "sqlha-p256-client"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}, pki.caCert, &ecdsaCliKey.PublicKey, pki.caKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate(ECDSA client): %v", err)
+	}
+	ecdsaCliTLS := &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
+		ServerName:       "localhost",
+		RootCAs:          pki.rootPool,
+		Certificates:     []tls.Certificate{{Certificate: [][]byte{ecdsaCliDER}, PrivateKey: ecdsaCliKey}},
+	}
+	if conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", proxy.Addr().String(), ecdsaCliTLS); err == nil {
+		_ = conn.SetDeadline(time.Now().Add(time.Second))
+		if _, rerr := roundTripZAPFrame(conn, []byte("ecdsa-client")); rerr == nil {
+			_ = conn.Close()
+			t.Fatalf("SECURITY VIOLATION: Pure-PQ mTLS proxy accepted ECDSA P-256 client cert")
+		}
+		_ = conn.Close()
+	}
+
+	// 5. NEGATIVE: Explicit SQL_ZAP_PURE_PQ=true and NewPQZAPProxy(PurePQ: true) reject ECDSA P-256 server certs.
+	if _, err := NewPQZAPProxy(PQZAPConfig{
+		ListenAddr:  "127.0.0.1:0",
+		BackendAddr: backendAddr,
+		TLSConfig:   &tls.Config{Certificates: []tls.Certificate{ecdsaPKI.serverCert}},
+		PurePQ:      true,
+		Authorizer:  sup,
+	}); !errors.Is(err, transport.ErrPurePQRequired) {
+		t.Fatalf("NewPQZAPProxy(PurePQ=true, ECDSA) = %v, want transport.ErrPurePQRequired", err)
+	}
+
+	badZAPEnv := map[string]string{
+		"SQL_NODE_ID":          "sql-bad",
+		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
+		"SQL_USER":             "hanzo",
+		"SQL_REPLICATION_USER": "replicator",
+		"SQL_ZAP_PQ_LISTEN":    "127.0.0.1:0",
+		"SQL_ZAP_TLS_CERT":     ecdsaPKI.serverCertPath,
+		"SQL_ZAP_TLS_KEY":      ecdsaPKI.serverKeyPath,
+		"SQL_ZAP_PURE_PQ":      "true",
+	}
+	badZAPCfg, err := LoadConfigFromEnv(func(k string) string { return badZAPEnv[k] }, nil)
+	if err != nil {
+		t.Fatalf("LoadConfigFromEnv(SQL_ZAP_PURE_PQ=true): %v", err)
+	}
+	if _, err := BuildZAPServerTLSConfig(badZAPCfg); !errors.Is(err, transport.ErrPurePQRequired) {
+		t.Fatalf("BuildZAPServerTLSConfig(SQL_ZAP_PURE_PQ=true, ECDSA) = %v, want ErrPurePQRequired", err)
+	}
+
+	// 6. Kine Pure-PQ: auto-detected on ML-DSA certs, explicit SQL_HA_PURE_PQ=true fails closed on nil TLS & ECDSA.
+	kineCfg, err := BuildKineConfig(cfg)
+	if err != nil {
+		t.Fatalf("BuildKineConfig(ML-DSA auto): %v", err)
+	}
+	if !kineCfg.PurePQ || !kineCfg.RequirePQ {
+		t.Fatalf("expected kineCfg PurePQ=true RequirePQ=true, got %+v", kineCfg)
+	}
+	kineStore := kine.NewStore(kineCfg)
+	defer kineStore.Close()
+	gotTLS := kineStore.TLSConfig()
+	if gotTLS == nil || gotTLS.MinVersion != tls.VersionTLS13 ||
+		len(gotTLS.CurvePreferences) != 1 || gotTLS.CurvePreferences[0] != tls.MLKEM1024 {
+		t.Fatalf("expected Pure-PQ kine.Store TLSConfig [MLKEM1024], got %+v", gotTLS)
+	}
+
+	// Explicit SQL_HA_PURE_PQ=true without TLS MUST fail closed with kine.ErrPQConfigRequired.
+	noTLSEnv := map[string]string{
+		"SQL_NODE_ID":          "sql-notls",
+		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
+		"SQL_USER":             "hanzo",
+		"SQL_REPLICATION_USER": "replicator",
+		"SQL_HA_PURE_PQ":       "true",
+	}
+	if _, err := LoadConfigFromEnv(func(k string) string { return noTLSEnv[k] }, nil); !errors.Is(err, kine.ErrPQConfigRequired) {
+		t.Fatalf("LoadConfigFromEnv(SQL_HA_PURE_PQ=true, no TLS) = %v, want kine.ErrPQConfigRequired", err)
+	}
+
+	// Explicit SQL_HA_PURE_PQ=true with ECDSA P-256 certs MUST fail closed.
+	ecdsaHAEnv := map[string]string{
+		"SQL_NODE_ID":          "sql-ecdsa",
+		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
+		"SQL_USER":             "hanzo",
+		"SQL_REPLICATION_USER": "replicator",
+		"SQL_HA_PURE_PQ":       "true",
+		"SQL_HA_TLS_CA":        ecdsaPKI.caCertPath,
+		"SQL_HA_TLS_CERT":      ecdsaPKI.clientCertPath,
+		"SQL_HA_TLS_KEY":       ecdsaPKI.clientKeyPath,
+	}
+	ecdsaHACfg, err := LoadConfigFromEnv(func(k string) string { return ecdsaHAEnv[k] }, nil)
+	if err != nil {
+		t.Fatalf("LoadConfigFromEnv(SQL_HA_PURE_PQ=true, ECDSA): %v", err)
+	}
+	if _, err := BuildKineConfig(ecdsaHACfg); !errors.Is(err, transport.ErrPurePQRequired) || !errors.Is(err, kine.ErrNonPQCertificate) {
+		t.Fatalf("BuildKineConfig(SQL_HA_PURE_PQ=true, ECDSA) = %v, want ErrPurePQRequired+ErrNonPQCertificate", err)
 	}
 }

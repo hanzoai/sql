@@ -4,8 +4,8 @@ go 1.27.1
 
 require (
 	github.com/lib/pq v1.12.3
-	hanzo.ai/ha v1.1.2
-	zap-proto.io/go v1.9.6
+	hanzo.ai/ha v1.1.3
+	zap-proto.io/go v1.9.7
 )
 
 require (
