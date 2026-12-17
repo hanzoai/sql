@@ -21,7 +21,7 @@ fi
 
 # Non-server commands (e.g. reconcile, psql, bash) run directly.
 case "$1" in
-  sqld|/usr/local/bin/sqld|postgres|/usr/lib/hanzo-sql/bin/postgres)
+  sqld|/usr/local/bin/sqld|postgres|/usr/lib/hanzo-sql/bin/postgres|/usr/lib/postgresql/19/bin/postgres)
     shift
     ;;
   *)
