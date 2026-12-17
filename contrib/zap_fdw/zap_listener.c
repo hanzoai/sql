@@ -54,6 +54,7 @@
 #include <sys/uio.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
@@ -66,6 +67,7 @@ PG_MODULE_MAGIC;
 
 /* GUCs */
 static bool zap_enabled = false;
+static char *zap_listen_address = NULL;
 static int  zap_port = 9651;
 static int  zap_workers = 4;
 static char *zap_database = NULL;
@@ -661,6 +663,8 @@ static int
 zap_listen(void)
 {
     struct sockaddr_in addr;
+    const char *bind_addr = (zap_listen_address && zap_listen_address[0] != '\0')
+                            ? zap_listen_address : "0.0.0.0";
     int opt = 1;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
 
@@ -672,14 +676,37 @@ zap_listen(void)
 #endif
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (strcmp(bind_addr, "*") == 0 || strcmp(bind_addr, "0.0.0.0") == 0)
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    else if (strcmp(bind_addr, "localhost") == 0)
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    else if (inet_pton(AF_INET, bind_addr, &addr.sin_addr) != 1)
+    {
+        close(fd);
+        ereport(ERROR, (errmsg("zap: invalid zap.listen_address \"%s\" (expected IPv4 address)", bind_addr)));
+    }
     addr.sin_port = htons(zap_port);
     if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) < 0)
-        ereport(ERROR, (errmsg("zap: bind() port %d failed: %m", zap_port)));
+    {
+        int save_errno = errno;
+        close(fd);
+        errno = save_errno;
+        ereport(ERROR, (errmsg("zap: bind() %s:%d failed: %m", bind_addr, zap_port)));
+    }
     if (listen(fd, 1024) < 0)
+    {
+        int save_errno = errno;
+        close(fd);
+        errno = save_errno;
         ereport(ERROR, (errmsg("zap: listen() failed: %m")));
+    }
     if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+    {
+        int save_errno = errno;
+        close(fd);
+        errno = save_errno;
         ereport(ERROR, (errmsg("zap: fcntl(O_NONBLOCK) failed: %m")));
+    }
     return fd;
 }
 
@@ -851,7 +878,10 @@ zap_worker_main(Datum main_arg)
     bool tx_worker = DatumGetInt32(main_arg) >= zap_workers;
 
     zap_worker_init();
-    elog(LOG, "zap: %s worker serving port %d", tx_worker ? "transaction" : "statement", zap_port);
+    elog(LOG, "zap: %s worker serving %s:%d",
+         tx_worker ? "transaction" : "statement",
+         (zap_listen_address && zap_listen_address[0] != '\0') ? zap_listen_address : "0.0.0.0",
+         zap_port);
     if (tx_worker)
         transaction_loop();
     else
@@ -886,6 +916,10 @@ _PG_init(void)
                              "Enable the ZAP-HTTP listener background workers.",
                              NULL, &zap_enabled, false,
                              PGC_POSTMASTER, 0, NULL, NULL, NULL);
+    DefineCustomStringVariable("zap.listen_address",
+                               "IPv4 address the ZAP-HTTP listener binds (default \"0.0.0.0\").",
+                               NULL, &zap_listen_address, "0.0.0.0",
+                               PGC_POSTMASTER, 0, NULL, NULL, NULL);
     DefineCustomIntVariable("zap.port",
                             "Port the ZAP-HTTP listener binds.",
                             NULL, &zap_port, 9651, 1, 65535,
@@ -932,6 +966,8 @@ _PG_init(void)
         worker.bgw_main_arg = Int32GetDatum(i);
         RegisterBackgroundWorker(&worker);
     }
-    elog(LOG, "zap: %d statement and %d transaction worker(s) on port %d",
-         zap_workers, zap_tx_workers, zap_port);
+    elog(LOG, "zap: %d statement and %d transaction worker(s) on %s:%d",
+         zap_workers, zap_tx_workers,
+         (zap_listen_address && zap_listen_address[0] != '\0') ? zap_listen_address : "0.0.0.0",
+         zap_port);
 }
