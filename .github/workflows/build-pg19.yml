@@ -69,7 +69,7 @@ jobs:
             set -euo pipefail
             echo "=== VERSION ==="
             /usr/local/bin/sqld --version
-            /usr/local/bin/sqld --version | grep -Eq "PostgreSQL 19\.[0-9]"
+            /usr/local/bin/sqld --version | grep -Eq "\(PostgreSQL\) 19\.[0-9]"
             ! /usr/local/bin/sqld --version | grep -qi "beta"
             echo "=== OPENSSL ==="
             openssl version

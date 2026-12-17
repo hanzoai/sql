@@ -28,7 +28,7 @@ ARG PG_MAJOR
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Verify GA PostgreSQL 19 (no beta) and OpenSSL 3.5+ native FIPS 203 ML-KEM
-RUN postgres --version | tee /dev/stderr | grep -Eq 'PostgreSQL 19\.[0-9]' \
+RUN postgres --version | tee /dev/stderr | grep -Eq '\(PostgreSQL\) 19\.[0-9]' \
     && ! postgres --version | grep -qi 'beta' \
     && openssl version \
     && openssl list -kem-algorithms | grep -q 'X25519MLKEM768' \
@@ -203,7 +203,7 @@ RUN ln -sf "/usr/lib/postgresql/${PG_MAJOR}/bin/postgres" /usr/local/bin/sqld \
     && ldconfig \
     && chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/sqlha /usr/local/bin/reconcile \
     && /usr/local/bin/reconcile --help >/dev/null \
-    && /usr/local/bin/sqld --version | tee /dev/stderr | grep -Eq 'PostgreSQL 19\.[0-9]' \
+    && /usr/local/bin/sqld --version | tee /dev/stderr | grep -Eq '\(PostgreSQL\) 19\.[0-9]' \
     && ! /usr/local/bin/sqld --version | grep -qi 'beta' \
     && openssl version \
     && openssl list -kem-algorithms | grep -q 'X25519MLKEM768' \
