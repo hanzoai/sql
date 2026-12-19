@@ -29,6 +29,12 @@ import (
 	"hanzo.ai/ha/kine"
 )
 
+type staticPrimaryAuthorizer struct{}
+
+func (staticPrimaryAuthorizer) Status() SupervisorStatus {
+	return SupervisorStatus{Role: RolePrimary, WriteAuthorized: true}
+}
+
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -36,6 +42,42 @@ func main() {
 	if err != nil {
 		logger.Error("configuration error", "err", err)
 		os.Exit(1)
+	}
+
+	if cfg.ZAPProxyOnly {
+		zapTLS, err := BuildZAPServerTLSConfig(cfg)
+		if err != nil {
+			logger.Error("PQ ZAP TLS configuration error", "err", err)
+			os.Exit(1)
+		}
+		zapProxy, err := NewPQZAPProxy(PQZAPConfig{
+			ListenAddr:  cfg.ZAPPQListen,
+			BackendAddr: cfg.ZAPBackendAddr,
+			TLSConfig:   zapTLS,
+			PurePQ:      cfg.ZAPPurePQ,
+			Authorizer:  staticPrimaryAuthorizer{},
+			Logger:      logger,
+		})
+		if err != nil {
+			logger.Error("failed to bind PQ ZAP listener", "err", err)
+			os.Exit(1)
+		}
+		logger.Info("starting hanzo-sql-ha standalone Pure-PQ ZAP proxy",
+			"listen", cfg.ZAPPQListen,
+			"backend", cfg.ZAPBackendAddr,
+			"pure_pq", cfg.ZAPPurePQ,
+			"require_client_cert", cfg.ZAPRequireClientCert,
+		)
+		zapProxy.Start()
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := zapProxy.Shutdown(shutCtx); err != nil {
+			logger.Warn("PQ ZAP proxy shutdown error", "err", err)
+		}
+		return
 	}
 
 	kineCfg, err := BuildKineConfig(cfg)

@@ -110,6 +110,7 @@ type Config struct {
 	fleetPQ     bool
 
 	// Native Post-Quantum ZAP proxy/listener configuration (SQL_ZAP_*).
+	ZAPProxyOnly         bool
 	ZAPPQListen          string
 	ZAPBackendAddr       string
 	ZAPTLSCert           string
@@ -161,9 +162,19 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		HATLSCA:             get("SQL_HA_TLS_CA"),
 		ZAPPQListen:         get("SQL_ZAP_PQ_LISTEN"),
 		ZAPBackendAddr:      defaultIfEmpty(get("SQL_ZAP_BACKEND_ADDR"), defaultZAPBackendAddr),
-		ZAPTLSCert:          get("SQL_ZAP_TLS_CERT"),
-		ZAPTLSKey:           get("SQL_ZAP_TLS_KEY"),
-		ZAPTLSCA:            get("SQL_ZAP_TLS_CA"),
+		ZAPTLSCert:          defaultIfEmpty(get("SQL_ZAP_TLS_CERT"), get("HANZO_ZAP_TLS_CERT")),
+		ZAPTLSKey:           defaultIfEmpty(get("SQL_ZAP_TLS_KEY"), get("HANZO_ZAP_TLS_KEY")),
+		ZAPTLSCA:            defaultIfEmpty(get("SQL_ZAP_TLS_CA"), get("HANZO_ZAP_TLS_CA")),
+	}
+	if rawProxyOnly := get("SQL_ZAP_PROXY_ONLY"); rawProxyOnly != "" {
+		b, err := parseBool(rawProxyOnly)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: invalid SQL_ZAP_PROXY_ONLY %q", ErrInvalidConfig, rawProxyOnly)
+		}
+		cfg.ZAPProxyOnly = b
+		if b && cfg.ZAPPQListen == "" {
+			cfg.ZAPPQListen = defaultIfEmpty(get("SQL_ZAP_LISTEN"), ":9651")
+		}
 	}
 
 	if rawPort := get("SQL_PORT"); rawPort != "" {
@@ -225,7 +236,11 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		cfg.HAPurePQ = b
 		cfg.haPurePQSet = true
 	}
-	if rawZAPPurePQ := get("SQL_ZAP_PURE_PQ"); rawZAPPurePQ != "" {
+	rawZAPPurePQ := get("SQL_ZAP_PURE_PQ")
+	if rawZAPPurePQ == "" {
+		rawZAPPurePQ = get("HANZO_ZAP_PURE_PQ")
+	}
+	if rawZAPPurePQ != "" {
 		b, err := parseBool(rawZAPPurePQ)
 		if err != nil {
 			return Config{}, fmt.Errorf("%w: invalid SQL_ZAP_PURE_PQ %q", ErrInvalidConfig, rawZAPPurePQ)
@@ -243,7 +258,7 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		cfg.ZAPRequireClientCert = true
 	}
 
-	fleet, err := fleetPolicy(get)
+	fleet, err := fleetPolicyForMode(get, cfg.ZAPProxyOnly)
 	if err != nil {
 		return Config{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
@@ -276,6 +291,24 @@ func RejectPatroniEnv(environ []string) error {
 
 // Validate enforces required fields and safety invariants on Config.
 func (c Config) Validate() error {
+	if c.ZAPProxyOnly {
+		if strings.TrimSpace(c.ZAPPQListen) == "" {
+			return fmt.Errorf("%w: SQL_ZAP_PROXY_ONLY requires SQL_ZAP_PQ_LISTEN or SQL_ZAP_LISTEN", ErrInvalidConfig)
+		}
+		if c.ZAPTLSCert == "" || c.ZAPTLSKey == "" {
+			return fmt.Errorf("%w: SQL_ZAP_PROXY_ONLY requires SQL_ZAP_TLS_CERT/KEY or HANZO_ZAP_TLS_CERT/KEY (zero plaintext fallback)", ErrInvalidConfig)
+		}
+		if c.ZAPRequireClientCert && c.ZAPTLSCA == "" {
+			return fmt.Errorf("%w: SQL_ZAP_REQUIRE_CLIENT_CERT=true requires SQL_ZAP_TLS_CA or HANZO_ZAP_TLS_CA", ErrInvalidConfig)
+		}
+		if strings.TrimSpace(c.ZAPBackendAddr) == "" {
+			return fmt.Errorf("%w: SQL_ZAP_BACKEND_ADDR must not be empty", ErrInvalidConfig)
+		}
+		if c.fleetPQ && !fleetLoopbackBackend(c.ZAPBackendAddr) {
+			return fmt.Errorf("%w: fleet SQL_ZAP_BACKEND_ADDR requires a numeric loopback IP and port", ErrInvalidConfig)
+		}
+		return nil
+	}
 	if strings.TrimSpace(c.NodeID) == "" {
 		return fmt.Errorf("%w: SQL_NODE_ID is required", ErrInvalidConfig)
 	}
