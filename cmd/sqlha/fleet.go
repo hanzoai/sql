@@ -41,7 +41,7 @@ func fleetPolicyForMode(get func(string) string, proxyOnly bool) (bool, error) {
 				return false, fmt.Errorf("fleet mTLS requires %s or %s", pair[0], pair[1])
 			}
 		}
-		for _, k := range []string{"SQL_ZAP_PURE_PQ", "HANZO_ZAP_PURE_PQ", "SQL_ZAP_REQUIRE_CLIENT_CERT"} {
+		for _, k := range []string{"SQL_ZAP_PURE_PQ", "SQL_ZAP_REQUIRE_CLIENT_CERT"} {
 			if v := get(k); v != "" {
 				if b, err := parseBool(v); err != nil || !b {
 					return false, fmt.Errorf("%s conflicts with fleet mTLS", k)

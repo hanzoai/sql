@@ -905,13 +905,13 @@ func TestFleetEnvBuilders(t *testing.T) {
 
 func TestLoadConfig_ZAPProxyOnlyMode(t *testing.T) {
 	pki := generateMLDSA65PKI(t)
+	// Zero opt-in PQ flags needed: SQL_ZAP_PROXY_ONLY unconditionally enforces Pure-PQ mTLS 1.3.
 	env := map[string]string{
-		"SQL_ZAP_PROXY_ONLY":    "true",
-		"SQL_ZAP_LISTEN":        ":9651",
-		"HANZO_PQ_CRYPTO_SUITE": "mlkem1024-mldsa65",
-		"HANZO_ZAP_TLS_CERT":    pki.serverCertPath,
-		"HANZO_ZAP_TLS_KEY":     pki.serverKeyPath,
-		"HANZO_ZAP_TLS_CA":      pki.caCertPath,
+		"SQL_ZAP_PROXY_ONLY": "true",
+		"SQL_ZAP_LISTEN":     ":9651",
+		"HANZO_ZAP_TLS_CERT": pki.serverCertPath,
+		"HANZO_ZAP_TLS_KEY":  pki.serverKeyPath,
+		"HANZO_ZAP_TLS_CA":   pki.caCertPath,
 	}
 	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil)
 	if err != nil {

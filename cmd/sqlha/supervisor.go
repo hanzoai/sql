@@ -172,8 +172,12 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 			return Config{}, fmt.Errorf("%w: invalid SQL_ZAP_PROXY_ONLY %q", ErrInvalidConfig, rawProxyOnly)
 		}
 		cfg.ZAPProxyOnly = b
-		if b && cfg.ZAPPQListen == "" {
-			cfg.ZAPPQListen = defaultIfEmpty(get("SQL_ZAP_LISTEN"), ":9651")
+		if b {
+			if cfg.ZAPPQListen == "" {
+				cfg.ZAPPQListen = defaultIfEmpty(get("SQL_ZAP_LISTEN"), ":9651")
+			}
+			// Standalone proxy mode enforces Pure-PQ mTLS 1.3 unconditionally by default.
+			cfg.ZAPPurePQ = true
 		}
 	}
 
@@ -236,11 +240,7 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		cfg.HAPurePQ = b
 		cfg.haPurePQSet = true
 	}
-	rawZAPPurePQ := get("SQL_ZAP_PURE_PQ")
-	if rawZAPPurePQ == "" {
-		rawZAPPurePQ = get("HANZO_ZAP_PURE_PQ")
-	}
-	if rawZAPPurePQ != "" {
+	if rawZAPPurePQ := get("SQL_ZAP_PURE_PQ"); rawZAPPurePQ != "" {
 		b, err := parseBool(rawZAPPurePQ)
 		if err != nil {
 			return Config{}, fmt.Errorf("%w: invalid SQL_ZAP_PURE_PQ %q", ErrInvalidConfig, rawZAPPurePQ)
