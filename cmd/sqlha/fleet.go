@@ -17,12 +17,38 @@ import (
 // fleetPolicy is opt-in. The standalone supervisor can still run without a
 // proxy or use an explicitly one-way listener. A named suite cannot downgrade.
 func fleetPolicy(get func(string) string) (bool, error) {
+	return fleetPolicyForMode(get, false)
+}
+
+func fleetPolicyForMode(get func(string) string, proxyOnly bool) (bool, error) {
 	switch get("HANZO_PQ_CRYPTO_SUITE") {
 	case "":
 		return false, nil
 	case "mlkem1024-mldsa65":
 	default:
 		return false, errors.New("unsupported HANZO_PQ_CRYPTO_SUITE")
+	}
+	if proxyOnly {
+		if get("SQL_ZAP_PQ_LISTEN") == "" && get("SQL_ZAP_LISTEN") == "" {
+			return false, errors.New("fleet mTLS requires SQL_ZAP_PQ_LISTEN or SQL_ZAP_LISTEN")
+		}
+		for _, pair := range [][2]string{
+			{"SQL_ZAP_TLS_CA", "HANZO_ZAP_TLS_CA"},
+			{"SQL_ZAP_TLS_CERT", "HANZO_ZAP_TLS_CERT"},
+			{"SQL_ZAP_TLS_KEY", "HANZO_ZAP_TLS_KEY"},
+		} {
+			if get(pair[0]) == "" && get(pair[1]) == "" {
+				return false, fmt.Errorf("fleet mTLS requires %s or %s", pair[0], pair[1])
+			}
+		}
+		for _, k := range []string{"SQL_ZAP_PURE_PQ", "HANZO_ZAP_PURE_PQ", "SQL_ZAP_REQUIRE_CLIENT_CERT"} {
+			if v := get(k); v != "" {
+				if b, err := parseBool(v); err != nil || !b {
+					return false, fmt.Errorf("%s conflicts with fleet mTLS", k)
+				}
+			}
+		}
+		return true, nil
 	}
 	for _, k := range []string{"SQL_ZAP_PQ_LISTEN", "SQL_ZAP_TLS_CA", "SQL_ZAP_TLS_CERT", "SQL_ZAP_TLS_KEY",
 		"HANZO_HA_ENDPOINTS", "SQL_HA_TLS_CA", "SQL_HA_TLS_CERT", "SQL_HA_TLS_KEY"} {

@@ -902,3 +902,35 @@ func TestFleetEnvBuilders(t *testing.T) {
 		t.Fatalf("standalone opt-out changed: %v", err)
 	}
 }
+
+func TestLoadConfig_ZAPProxyOnlyMode(t *testing.T) {
+	pki := generateMLDSA65PKI(t)
+	env := map[string]string{
+		"SQL_ZAP_PROXY_ONLY":    "true",
+		"SQL_ZAP_LISTEN":        ":9651",
+		"HANZO_PQ_CRYPTO_SUITE": "mlkem1024-mldsa65",
+		"HANZO_ZAP_TLS_CERT":    pki.serverCertPath,
+		"HANZO_ZAP_TLS_KEY":     pki.serverKeyPath,
+		"HANZO_ZAP_TLS_CA":      pki.caCertPath,
+	}
+	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil)
+	if err != nil {
+		t.Fatalf("LoadConfigFromEnv(proxy-only): %v", err)
+	}
+	if !cfg.ZAPProxyOnly || cfg.ZAPPQListen != ":9651" || cfg.ZAPBackendAddr != "127.0.0.1:9652" || !cfg.ZAPPurePQ || !cfg.ZAPRequireClientCert {
+		t.Fatalf("unexpected proxy-only config: %+v", cfg)
+	}
+	tlsCfg, err := BuildZAPServerTLSConfig(cfg)
+	if err != nil {
+		t.Fatalf("BuildZAPServerTLSConfig: %v", err)
+	}
+	if tlsCfg.ClientAuth != tls.RequireAndVerifyClientCert || len(tlsCfg.CurvePreferences) != 1 || tlsCfg.CurvePreferences[0] != tls.MLKEM1024 {
+		t.Fatalf("expected strict Pure-PQ mTLS 1.3 MLKEM1024 config, got %+v", tlsCfg)
+	}
+
+	// Missing certs in proxy-only mode MUST fail closed.
+	delete(env, "HANZO_ZAP_TLS_CERT")
+	if _, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig when certs missing in proxy-only mode, got %v", err)
+	}
+}
