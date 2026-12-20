@@ -912,23 +912,25 @@ func TestFleetEnvBuilders(t *testing.T) {
 	}
 	env["SQL_ZAP_BACKEND_ADDR"] = "sql.svc:9652"
 	if _, err := LoadConfigFromEnv(get, nil); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("fleet allowed remote plaintext backend: %v", err)
+		t.Fatalf("allowed remote plaintext backend: %v", err)
 	}
 	delete(env, "SQL_ZAP_BACKEND_ADDR")
-	env["SQL_ZAP_REQUIRE_CLIENT_CERT"] = "false"
-	if _, err := LoadConfigFromEnv(get, nil); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("opt-out: %v", err)
-	}
-	// Even without HANZO_PQ_CRYPTO_SUITE, downgrade toggles MUST fail closed!
-	delete(env, "HANZO_PQ_CRYPTO_SUITE")
-	if _, err := LoadConfigFromEnv(get, nil); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("downgrade toggle SQL_ZAP_REQUIRE_CLIENT_CERT=false must fail closed even without HANZO_PQ_CRYPTO_SUITE")
-	}
-	delete(env, "SQL_ZAP_REQUIRE_CLIENT_CERT")
-	for _, flag := range []string{"SQL_ZAP_PURE_PQ", "SQL_HA_PURE_PQ", "HANZO_HA_PURE_PQ", "SQL_HA_REQUIRE_PQ"} {
+	// Legacy PQ-toggle env vars are ignored: Pure-PQ mTLS 1.3 remains unconditionally enabled.
+	for _, flag := range []string{
+		"HANZO_PQ_CRYPTO_SUITE",
+		"SQL_ZAP_REQUIRE_CLIENT_CERT",
+		"SQL_ZAP_PURE_PQ",
+		"SQL_HA_PURE_PQ",
+		"HANZO_HA_PURE_PQ",
+		"SQL_HA_REQUIRE_PQ",
+	} {
 		env[flag] = "false"
-		if _, err := LoadConfigFromEnv(get, nil); !errors.Is(err, ErrInvalidConfig) {
-			t.Fatalf("%s=false must fail closed", flag)
+		gotCfg, err := LoadConfigFromEnv(get, nil)
+		if err != nil {
+			t.Fatalf("leftover %s=false must not crash startup: %v", flag, err)
+		}
+		if !gotCfg.HARequirePQ || !gotCfg.HAPurePQ || !gotCfg.ZAPPurePQ || !gotCfg.ZAPRequireClientCert {
+			t.Fatalf("leftover %s=false weakened unconditional Pure-PQ config: %+v", flag, gotCfg)
 		}
 		delete(env, flag)
 	}

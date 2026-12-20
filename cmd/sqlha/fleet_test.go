@@ -3,6 +3,8 @@ package main
 import (
 	"crypto/tls"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -10,9 +12,8 @@ import (
 
 func fleetEnv(p testMLDSA65PKI) map[string]string {
 	return map[string]string{
-		"HANZO_PQ_CRYPTO_SUITE": "mlkem1024-mldsa65",
-		"HANZO_HA_ENDPOINTS":    "https://localhost:2379",
-		"SQL_NODE_ID":           "sql-test", "SQL_ADVERTISE_ADDR": "127.0.0.1:5432",
+		"HANZO_HA_ENDPOINTS": "https://localhost:2379",
+		"SQL_NODE_ID":        "sql-test", "SQL_ADVERTISE_ADDR": "127.0.0.1:5432",
 		"SQL_USER": "test", "SQL_REPLICATION_USER": "replicator",
 		"SQL_ZAP_PQ_LISTEN": "127.0.0.1:9651", "SQL_ZAP_TLS_CA": p.caCertPath,
 		"SQL_ZAP_TLS_CERT": p.serverCertPath, "SQL_ZAP_TLS_KEY": p.serverKeyPath,
@@ -20,30 +21,48 @@ func fleetEnv(p testMLDSA65PKI) map[string]string {
 	}
 }
 
-func TestFleetPolicy(t *testing.T) {
-	env := fleetEnv(generateMLDSA65PKI(t))
-	get := func(k string) string { return env[k] }
-	if on, err := fleetPolicy(get); !on || err != nil {
-		t.Fatalf("valid profile: %v", err)
+func TestZeroConfigDefaultPQTLSDir(t *testing.T) {
+	pki := generateMLDSA65PKI(t)
+	dir := t.TempDir()
+	copyFile := func(src, dst string) {
+		t.Helper()
+		b, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	for k, v := range map[string]string{
-		"SQL_ZAP_TLS_CA": "", "SQL_ZAP_TLS_CERT": "", "SQL_ZAP_TLS_KEY": "", "SQL_ZAP_PQ_LISTEN": "",
-		"SQL_HA_TLS_CA": "", "SQL_HA_TLS_CERT": "", "SQL_HA_TLS_KEY": "",
-		"SQL_ZAP_PURE_PQ": "false", "SQL_HA_REQUIRE_PQ": "off", "SQL_HA_PURE_PQ": "false",
-		"HANZO_HA_PURE_PQ": "no", "SQL_ZAP_REQUIRE_CLIENT_CERT": "0",
-		"HANZO_PQ_CRYPTO_SUITE": "typo", "HANZO_HA_ENDPOINTS": "https://localhost:2379,http://localhost:2379",
-	} {
-		t.Run(k, func(t *testing.T) {
-			old := env[k]
-			env[k] = v
-			defer func() { env[k] = old }()
-			if _, err := fleetPolicy(get); err == nil {
-				t.Fatal("weak fleet profile accepted")
-			}
-		})
+	copyFile(pki.caCertPath, filepath.Join(dir, "ca.crt"))
+	copyFile(pki.serverCertPath, filepath.Join(dir, "tls.crt"))
+	copyFile(pki.serverKeyPath, filepath.Join(dir, "tls.key"))
+
+	env := map[string]string{
+		"SQL_NODE_ID":          "sql-0",
+		"SQL_ADVERTISE_ADDR":   "127.0.0.1:5432",
+		"SQL_USER":             "postgres",
+		"SQL_REPLICATION_USER": "replicator",
+		"SQL_ZAP_PQ_LISTEN":    "127.0.0.1:9651",
+		"HANZO_PQ_TLS_DIR":     dir,
 	}
-	if on, err := fleetPolicy(func(string) string { return "" }); on || err != nil {
-		t.Fatal("standalone changed")
+	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil)
+	if err != nil {
+		t.Fatalf("LoadConfigFromEnv(zero-config TLS dir): %v", err)
+	}
+	if cfg.HATLSCA != filepath.Join(dir, "ca.crt") ||
+		cfg.HATLSCert != filepath.Join(dir, "tls.crt") ||
+		cfg.HATLSKey != filepath.Join(dir, "tls.key") ||
+		cfg.ZAPTLSCA != filepath.Join(dir, "ca.crt") ||
+		cfg.ZAPTLSCert != filepath.Join(dir, "tls.crt") ||
+		cfg.ZAPTLSKey != filepath.Join(dir, "tls.key") {
+		t.Fatalf("unexpected auto-loaded TLS paths: %+v", cfg)
+	}
+	if _, err := BuildKineConfig(cfg); err != nil {
+		t.Fatalf("BuildKineConfig(auto-loaded): %v", err)
+	}
+	if _, err := BuildZAPServerTLSConfig(cfg); err != nil {
+		t.Fatalf("BuildZAPServerTLSConfig(auto-loaded): %v", err)
 	}
 }
 
