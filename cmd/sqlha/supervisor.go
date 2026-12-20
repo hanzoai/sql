@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +42,7 @@ const (
 	defaultHARenewEvery   = 5 * time.Second
 	defaultHAHealthAddr   = ":8008"
 	defaultZAPBackendAddr = "127.0.0.1:9652"
+	defaultPQTLSPath      = "/etc/hanzo/pq-zap-tls"
 	fencedAppNamePrefix   = "hanzo-sql-ha:"
 	sqlAlterReadOnlyOn    = "ALTER SYSTEM SET default_transaction_read_only = on"
 	sqlAlterReadOnlyOff   = "ALTER SYSTEM SET default_transaction_read_only = off"
@@ -106,7 +108,6 @@ type Config struct {
 	HATLSCA     string
 	HARequirePQ bool
 	HAPurePQ    bool
-	fleetPQ     bool
 
 	// Native Pure-PQ mTLS 1.3 ZAP proxy/listener configuration (SQL_ZAP_*).
 	ZAPProxyOnly         bool
@@ -168,6 +169,23 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		ZAPRequireClientCert: true,
 		ZAPPurePQ:            true,
 	}
+
+	// Canonical zero-config PQ-TLS bundle auto-load from /etc/hanzo/pq-zap-tls
+	// (overridable via HANZO_PQ_TLS_DIR or explicit per-file env vars).
+	explicitTLSDir := get("HANZO_PQ_TLS_DIR")
+	tlsDir := defaultIfEmpty(explicitTLSDir, defaultPQTLSPath)
+	if explicitTLSDir != "" || tlsBundleExists(tlsDir) {
+		if cfg.HATLSCert == "" && cfg.HATLSKey == "" && cfg.HATLSCA == "" {
+			cfg.HATLSCert = filepath.Join(tlsDir, "tls.crt")
+			cfg.HATLSKey = filepath.Join(tlsDir, "tls.key")
+			cfg.HATLSCA = filepath.Join(tlsDir, "ca.crt")
+		}
+		if cfg.ZAPTLSCert == "" && cfg.ZAPTLSKey == "" && cfg.ZAPTLSCA == "" {
+			cfg.ZAPTLSCert = filepath.Join(tlsDir, "tls.crt")
+			cfg.ZAPTLSKey = filepath.Join(tlsDir, "tls.key")
+			cfg.ZAPTLSCA = filepath.Join(tlsDir, "ca.crt")
+		}
+	}
 	if rawProxyOnly := get("SQL_ZAP_PROXY_ONLY"); rawProxyOnly != "" {
 		b, err := parseBool(rawProxyOnly)
 		if err != nil {
@@ -223,30 +241,6 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 	if strings.EqualFold(cfg.HealthAddr, "off") || strings.EqualFold(cfg.HealthAddr, "none") {
 		cfg.HealthAddr = ""
 	}
-	// Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA-65) is unconditional default.
-	// Any legacy downgrade toggle set to a falsy/invalid value fails closed.
-	for _, key := range []string{
-		"SQL_HA_REQUIRE_PQ",
-		"SQL_HA_PURE_PQ",
-		"HANZO_HA_PURE_PQ",
-		"SQL_ZAP_PURE_PQ",
-		"SQL_ZAP_REQUIRE_CLIENT_CERT",
-	} {
-		if raw := get(key); raw != "" {
-			b, err := parseBool(raw)
-			if err != nil || !b {
-				return Config{}, fmt.Errorf("%w: %s=%q cannot disable unconditional Pure-PQ mTLS 1.3", ErrInvalidConfig, key, raw)
-			}
-		}
-	}
-
-	fleet, err := fleetPolicyForMode(get, cfg.ZAPProxyOnly)
-	if err != nil {
-		return Config{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
-	}
-	if fleet {
-		cfg.fleetPQ = true
-	}
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -284,8 +278,8 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(c.ZAPBackendAddr) == "" {
 			return fmt.Errorf("%w: SQL_ZAP_BACKEND_ADDR must not be empty", ErrInvalidConfig)
 		}
-		if c.fleetPQ && !fleetLoopbackBackend(c.ZAPBackendAddr) {
-			return fmt.Errorf("%w: fleet SQL_ZAP_BACKEND_ADDR requires a numeric loopback IP and port", ErrInvalidConfig)
+		if !fleetLoopbackBackend(c.ZAPBackendAddr) {
+			return fmt.Errorf("%w: SQL_ZAP_BACKEND_ADDR requires a numeric loopback IP and port", ErrInvalidConfig)
 		}
 		return nil
 	}
@@ -327,15 +321,15 @@ func (c Config) Validate() error {
 	if (c.ZAPTLSCert != "") != (c.ZAPTLSKey != "") {
 		return fmt.Errorf("%w: SQL_ZAP_TLS_CERT and SQL_ZAP_TLS_KEY must both be set", ErrInvalidConfig)
 	}
-	if c.fleetPQ && !fleetLoopbackBackend(c.ZAPBackendAddr) {
-		return fmt.Errorf("%w: fleet SQL_ZAP_BACKEND_ADDR requires a numeric loopback IP and port", ErrInvalidConfig)
-	}
 	if c.ZAPPQListen != "" {
 		if c.ZAPTLSCert == "" || c.ZAPTLSKey == "" || c.ZAPTLSCA == "" {
 			return fmt.Errorf("%w: SQL_ZAP_PQ_LISTEN requires SQL_ZAP_TLS_CERT, SQL_ZAP_TLS_KEY, and SQL_ZAP_TLS_CA (zero plaintext or one-way TLS fallback)", ErrInvalidConfig)
 		}
 		if strings.TrimSpace(c.ZAPBackendAddr) == "" {
 			return fmt.Errorf("%w: SQL_ZAP_BACKEND_ADDR must not be empty when SQL_ZAP_PQ_LISTEN is set", ErrInvalidConfig)
+		}
+		if !fleetLoopbackBackend(c.ZAPBackendAddr) {
+			return fmt.Errorf("%w: SQL_ZAP_BACKEND_ADDR requires a numeric loopback IP and port", ErrInvalidConfig)
 		}
 	}
 	return nil
