@@ -258,6 +258,9 @@ func baseTestConfig(nodeID, addr string) Config {
 		RenewInterval:       5 * time.Second,
 		Takeover:            true,
 		Durability:          adapters.StandardAsync,
+		HATLSCert:           "/etc/hanzo/tls/ha.crt",
+		HATLSKey:            "/etc/hanzo/tls/ha.key",
+		HATLSCA:             "/etc/hanzo/tls/ca.crt",
 	}
 }
 
@@ -289,6 +292,9 @@ func TestConfigParsingAndDefaults(t *testing.T) {
 		"SQL_USER":                 "hanzo",
 		"SQL_REPLICATION_USER":     "replicator",
 		"SQL_REPLICATION_PASSWORD": "secret",
+		"SQL_HA_TLS_CA":            "/etc/hanzo/tls/ca.crt",
+		"SQL_HA_TLS_CERT":          "/etc/hanzo/tls/ha.crt",
+		"SQL_HA_TLS_KEY":           "/etc/hanzo/tls/ha.key",
 	}
 	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, []string{"SQL_NODE_ID=sql-0"})
 	if err != nil {
@@ -783,34 +789,19 @@ func TestCanonicalSQLDataPlaneAndPQKineFailClosed(t *testing.T) {
 		t.Fatalf("expected canonical sql data plane in hanzo.ai/ha/adapters")
 	}
 
+	// Without HA TLS cert/key/CA, LoadConfigFromEnv MUST fail closed unconditionally.
 	env := map[string]string{
 		"SQL_NODE_ID":          "sql-0",
 		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
 		"SQL_USER":             "hanzo",
 		"SQL_REPLICATION_USER": "replicator",
 	}
-	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil)
-	if err != nil {
-		t.Fatalf("LoadConfigFromEnv default: %v", err)
-	}
-	if cfg.LeaseKey != spec.LeaseKey || cfg.LeaseKey != "/hanzo/ha/pg/writer" {
-		t.Fatalf("expected canonical sql lease key %q, got %q", spec.LeaseKey, cfg.LeaseKey)
-	}
-	if cfg.Domain != spec.Domain || cfg.Domain != quasarha.DomainDataSQL {
-		t.Fatalf("expected canonical sql domain %q, got %q", quasarha.DomainDataSQL, cfg.Domain)
-	}
-	if cfg.HARequirePQ {
-		t.Fatalf("expected HARequirePQ=false by default")
-	}
-
-	// SQL_HA_REQUIRE_PQ=true without cert/CA MUST fail closed in both LoadConfigFromEnv and BuildKineConfig.
-	env["SQL_HA_REQUIRE_PQ"] = "true"
 	if _, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil); !errors.Is(err, ErrInvalidConfig) || !errors.Is(err, kine.ErrPQConfigRequired) {
-		t.Fatalf("expected ErrInvalidConfig+kine.ErrPQConfigRequired when SQL_HA_REQUIRE_PQ=true without certs, got %v", err)
+		t.Fatalf("expected ErrInvalidConfig+kine.ErrPQConfigRequired without HA TLS certs, got %v", err)
 	}
 
 	directCfg := baseTestConfig("sql-0", "10.0.0.10:5432")
-	directCfg.HARequirePQ = true
+	directCfg.HATLSCert, directCfg.HATLSKey, directCfg.HATLSCA = "", "", ""
 	if _, err := BuildKineConfig(directCfg); !errors.Is(err, kine.ErrPQConfigRequired) {
 		t.Fatalf("expected BuildKineConfig to fail closed with ErrPQConfigRequired, got %v", err)
 	}
@@ -825,29 +816,37 @@ func TestCanonicalSQLDataPlaneAndPQKineFailClosed(t *testing.T) {
 		t.Fatalf("expected kine.Store.Get to fail closed with ErrPQConfigRequired, got %v", err)
 	}
 
-	// With valid CA + client cert/key, BuildKineConfig pins TLS 1.3 + X25519MLKEM768.
-	pki := generateTestPKI(t)
+	// With valid ML-DSA-65 CA + client cert/key, BuildKineConfig unconditionally pins TLS 1.3 + MLKEM1024 only.
+	pki := generateMLDSA65PKI(t)
 	env["SQL_HA_TLS_CA"] = pki.caCertPath
 	env["SQL_HA_TLS_CERT"] = pki.clientCertPath
 	env["SQL_HA_TLS_KEY"] = pki.clientKeyPath
-	cfg, err = LoadConfigFromEnv(func(k string) string { return env[k] }, nil)
+	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil)
 	if err != nil {
-		t.Fatalf("LoadConfigFromEnv with PQ kine TLS: %v", err)
+		t.Fatalf("LoadConfigFromEnv with Pure-PQ kine TLS: %v", err)
+	}
+	if cfg.LeaseKey != spec.LeaseKey || cfg.LeaseKey != "/hanzo/ha/pg/writer" {
+		t.Fatalf("expected canonical sql lease key %q, got %q", spec.LeaseKey, cfg.LeaseKey)
+	}
+	if cfg.Domain != spec.Domain || cfg.Domain != quasarha.DomainDataSQL {
+		t.Fatalf("expected canonical sql domain %q, got %q", quasarha.DomainDataSQL, cfg.Domain)
+	}
+	if !cfg.HARequirePQ || !cfg.HAPurePQ {
+		t.Fatalf("expected HARequirePQ=true and HAPurePQ=true unconditionally")
 	}
 	kineCfg, err := BuildKineConfig(cfg)
 	if err != nil {
-		t.Fatalf("BuildKineConfig with valid PQ TLS: %v", err)
+		t.Fatalf("BuildKineConfig with valid Pure-PQ TLS: %v", err)
 	}
-	if !kineCfg.RequirePQ || kineCfg.TLSConfig == nil {
-		t.Fatalf("expected RequirePQ=true and non-nil TLSConfig")
+	if !kineCfg.RequirePQ || !kineCfg.PurePQ || kineCfg.TLSConfig == nil {
+		t.Fatalf("expected RequirePQ=true, PurePQ=true, and non-nil TLSConfig")
 	}
 	if kineCfg.TLSConfig.MinVersion != tls.VersionTLS13 {
 		t.Fatalf("expected TLS 1.3 MinVersion, got 0x%04x", kineCfg.TLSConfig.MinVersion)
 	}
-	if len(kineCfg.TLSConfig.CurvePreferences) != 2 ||
-		kineCfg.TLSConfig.CurvePreferences[0] != tls.MLKEM1024 ||
-		kineCfg.TLSConfig.CurvePreferences[1] != tls.X25519MLKEM768 {
-		t.Fatalf("expected CurvePreferences=[MLKEM1024 X25519MLKEM768], got %v", kineCfg.TLSConfig.CurvePreferences)
+	if len(kineCfg.TLSConfig.CurvePreferences) != 1 ||
+		kineCfg.TLSConfig.CurvePreferences[0] != tls.MLKEM1024 {
+		t.Fatalf("expected CurvePreferences=[MLKEM1024], got %v", kineCfg.TLSConfig.CurvePreferences)
 	}
 	if len(kineCfg.TLSConfig.Certificates) != 1 || kineCfg.TLSConfig.RootCAs == nil {
 		t.Fatalf("expected client certificate and RootCAs loaded on kine TLSConfig")
@@ -857,9 +856,8 @@ func TestCanonicalSQLDataPlaneAndPQKineFailClosed(t *testing.T) {
 	defer pqStore.Close()
 	gotTLS := pqStore.TLSConfig()
 	if gotTLS == nil || gotTLS.MinVersion != tls.VersionTLS13 ||
-		len(gotTLS.CurvePreferences) != 2 ||
-		gotTLS.CurvePreferences[0] != tls.MLKEM1024 ||
-		gotTLS.CurvePreferences[1] != tls.X25519MLKEM768 {
-		t.Fatalf("unexpected kine.Store PQ TLSConfig: %+v", gotTLS)
+		len(gotTLS.CurvePreferences) != 1 ||
+		gotTLS.CurvePreferences[0] != tls.MLKEM1024 {
+		t.Fatalf("unexpected kine.Store Pure-PQ TLSConfig: %+v", gotTLS)
 	}
 }

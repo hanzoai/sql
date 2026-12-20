@@ -54,7 +54,6 @@ func main() {
 			ListenAddr:  cfg.ZAPPQListen,
 			BackendAddr: cfg.ZAPBackendAddr,
 			TLSConfig:   zapTLS,
-			PurePQ:      cfg.ZAPPurePQ,
 			Authorizer:  staticPrimaryAuthorizer{},
 			Logger:      logger,
 		})
@@ -131,7 +130,6 @@ func main() {
 			ListenAddr:  cfg.ZAPPQListen,
 			BackendAddr: cfg.ZAPBackendAddr,
 			TLSConfig:   zapTLS,
-			PurePQ:      cfg.ZAPPurePQ,
 			Authorizer:  sup,
 			Logger:      logger,
 		})
