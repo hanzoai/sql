@@ -100,16 +100,15 @@ type Config struct {
 	Durability    adapters.DurabilityMode
 	HealthAddr    string
 
-	// Kine Quasar coordination PQ-TLS configuration (SQL_HA_*).
+	// Kine Quasar coordination Pure-PQ mTLS 1.3 configuration (SQL_HA_*).
 	HATLSCert   string
 	HATLSKey    string
 	HATLSCA     string
 	HARequirePQ bool
 	HAPurePQ    bool
-	haPurePQSet bool
 	fleetPQ     bool
 
-	// Native Post-Quantum ZAP proxy/listener configuration (SQL_ZAP_*).
+	// Native Pure-PQ mTLS 1.3 ZAP proxy/listener configuration (SQL_ZAP_*).
 	ZAPProxyOnly         bool
 	ZAPPQListen          string
 	ZAPBackendAddr       string
@@ -118,7 +117,6 @@ type Config struct {
 	ZAPTLSCA             string
 	ZAPRequireClientCert bool
 	ZAPPurePQ            bool
-	zapPurePQSet         bool
 }
 
 // LoadConfigFromEnv parses and validates Config from canonical Hanzo env vars.
@@ -157,14 +155,18 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		Takeover:            false,
 		Durability:          adapters.FinancialSyncStrict,
 		HealthAddr:          defaultIfEmpty(get("HANZO_HA_HEALTH_ADDR"), defaultHAHealthAddr),
-		HATLSCert:           get("SQL_HA_TLS_CERT"),
-		HATLSKey:            get("SQL_HA_TLS_KEY"),
-		HATLSCA:             get("SQL_HA_TLS_CA"),
-		ZAPPQListen:         get("SQL_ZAP_PQ_LISTEN"),
-		ZAPBackendAddr:      defaultIfEmpty(get("SQL_ZAP_BACKEND_ADDR"), defaultZAPBackendAddr),
-		ZAPTLSCert:          defaultIfEmpty(get("SQL_ZAP_TLS_CERT"), get("HANZO_ZAP_TLS_CERT")),
-		ZAPTLSKey:           defaultIfEmpty(get("SQL_ZAP_TLS_KEY"), get("HANZO_ZAP_TLS_KEY")),
-		ZAPTLSCA:            defaultIfEmpty(get("SQL_ZAP_TLS_CA"), get("HANZO_ZAP_TLS_CA")),
+		HATLSCert:            get("SQL_HA_TLS_CERT"),
+		HATLSKey:             get("SQL_HA_TLS_KEY"),
+		HATLSCA:              get("SQL_HA_TLS_CA"),
+		HARequirePQ:          true,
+		HAPurePQ:             true,
+		ZAPPQListen:          get("SQL_ZAP_PQ_LISTEN"),
+		ZAPBackendAddr:       defaultIfEmpty(get("SQL_ZAP_BACKEND_ADDR"), defaultZAPBackendAddr),
+		ZAPTLSCert:           defaultIfEmpty(get("SQL_ZAP_TLS_CERT"), get("HANZO_ZAP_TLS_CERT")),
+		ZAPTLSKey:            defaultIfEmpty(get("SQL_ZAP_TLS_KEY"), get("HANZO_ZAP_TLS_KEY")),
+		ZAPTLSCA:             defaultIfEmpty(get("SQL_ZAP_TLS_CA"), get("HANZO_ZAP_TLS_CA")),
+		ZAPRequireClientCert: true,
+		ZAPPurePQ:            true,
 	}
 	if rawProxyOnly := get("SQL_ZAP_PROXY_ONLY"); rawProxyOnly != "" {
 		b, err := parseBool(rawProxyOnly)
@@ -221,41 +223,21 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 	if strings.EqualFold(cfg.HealthAddr, "off") || strings.EqualFold(cfg.HealthAddr, "none") {
 		cfg.HealthAddr = ""
 	}
-	if rawReqPQ := get("SQL_HA_REQUIRE_PQ"); rawReqPQ != "" {
-		b, err := parseBool(rawReqPQ)
-		if err != nil {
-			return Config{}, fmt.Errorf("%w: invalid SQL_HA_REQUIRE_PQ %q", ErrInvalidConfig, rawReqPQ)
+	// Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA-65) is unconditional default.
+	// Any legacy downgrade toggle set to a falsy/invalid value fails closed.
+	for _, key := range []string{
+		"SQL_HA_REQUIRE_PQ",
+		"SQL_HA_PURE_PQ",
+		"HANZO_HA_PURE_PQ",
+		"SQL_ZAP_PURE_PQ",
+		"SQL_ZAP_REQUIRE_CLIENT_CERT",
+	} {
+		if raw := get(key); raw != "" {
+			b, err := parseBool(raw)
+			if err != nil || !b {
+				return Config{}, fmt.Errorf("%w: %s=%q cannot disable unconditional Pure-PQ mTLS 1.3", ErrInvalidConfig, key, raw)
+			}
 		}
-		cfg.HARequirePQ = b
-	}
-	rawHAPurePQ := get("SQL_HA_PURE_PQ")
-	if rawHAPurePQ == "" {
-		rawHAPurePQ = get("HANZO_HA_PURE_PQ")
-	}
-	if rawHAPurePQ != "" {
-		b, err := parseBool(rawHAPurePQ)
-		if err != nil {
-			return Config{}, fmt.Errorf("%w: invalid SQL_HA_PURE_PQ %q", ErrInvalidConfig, rawHAPurePQ)
-		}
-		cfg.HAPurePQ = b
-		cfg.haPurePQSet = true
-	}
-	if rawZAPPurePQ := get("SQL_ZAP_PURE_PQ"); rawZAPPurePQ != "" {
-		b, err := parseBool(rawZAPPurePQ)
-		if err != nil {
-			return Config{}, fmt.Errorf("%w: invalid SQL_ZAP_PURE_PQ %q", ErrInvalidConfig, rawZAPPurePQ)
-		}
-		cfg.ZAPPurePQ = b
-		cfg.zapPurePQSet = true
-	}
-	if rawReqClient := get("SQL_ZAP_REQUIRE_CLIENT_CERT"); rawReqClient != "" {
-		b, err := parseBool(rawReqClient)
-		if err != nil {
-			return Config{}, fmt.Errorf("%w: invalid SQL_ZAP_REQUIRE_CLIENT_CERT %q", ErrInvalidConfig, rawReqClient)
-		}
-		cfg.ZAPRequireClientCert = b
-	} else if cfg.ZAPTLSCA != "" {
-		cfg.ZAPRequireClientCert = true
 	}
 
 	fleet, err := fleetPolicyForMode(get, cfg.ZAPProxyOnly)
@@ -264,8 +246,6 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 	}
 	if fleet {
 		cfg.fleetPQ = true
-		cfg.HARequirePQ, cfg.HAPurePQ = true, true
-		cfg.ZAPPurePQ, cfg.ZAPRequireClientCert = true, true
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -298,8 +278,8 @@ func (c Config) Validate() error {
 		if c.ZAPTLSCert == "" || c.ZAPTLSKey == "" {
 			return fmt.Errorf("%w: SQL_ZAP_PROXY_ONLY requires SQL_ZAP_TLS_CERT/KEY or HANZO_ZAP_TLS_CERT/KEY (zero plaintext fallback)", ErrInvalidConfig)
 		}
-		if c.ZAPRequireClientCert && c.ZAPTLSCA == "" {
-			return fmt.Errorf("%w: SQL_ZAP_REQUIRE_CLIENT_CERT=true requires SQL_ZAP_TLS_CA or HANZO_ZAP_TLS_CA", ErrInvalidConfig)
+		if c.ZAPTLSCA == "" {
+			return fmt.Errorf("%w: SQL_ZAP_PROXY_ONLY requires SQL_ZAP_TLS_CA or HANZO_ZAP_TLS_CA for mutual Pure-PQ TLS (one-way TLS forbidden)", ErrInvalidConfig)
 		}
 		if strings.TrimSpace(c.ZAPBackendAddr) == "" {
 			return fmt.Errorf("%w: SQL_ZAP_BACKEND_ADDR must not be empty", ErrInvalidConfig)
@@ -340,22 +320,19 @@ func (c Config) Validate() error {
 	if (c.HATLSCert != "") != (c.HATLSKey != "") {
 		return fmt.Errorf("%w: SQL_HA_TLS_CERT and SQL_HA_TLS_KEY must both be set", ErrInvalidConfig)
 	}
-	if (c.HARequirePQ || c.HAPurePQ) && c.HATLSCert == "" && c.HATLSCA == "" {
-		return fmt.Errorf("%w: %w: SQL_HA_REQUIRE_PQ/SQL_HA_PURE_PQ requires SQL_HA_TLS_CA or SQL_HA_TLS_CERT/SQL_HA_TLS_KEY",
+	if c.HATLSCert == "" || c.HATLSKey == "" || c.HATLSCA == "" {
+		return fmt.Errorf("%w: %w: Pure-PQ mTLS 1.3 requires SQL_HA_TLS_CA, SQL_HA_TLS_CERT, and SQL_HA_TLS_KEY",
 			ErrInvalidConfig, kine.ErrPQConfigRequired)
 	}
 	if (c.ZAPTLSCert != "") != (c.ZAPTLSKey != "") {
 		return fmt.Errorf("%w: SQL_ZAP_TLS_CERT and SQL_ZAP_TLS_KEY must both be set", ErrInvalidConfig)
 	}
-	if c.ZAPRequireClientCert && c.ZAPTLSCA == "" {
-		return fmt.Errorf("%w: SQL_ZAP_REQUIRE_CLIENT_CERT=true requires SQL_ZAP_TLS_CA", ErrInvalidConfig)
-	}
 	if c.fleetPQ && !fleetLoopbackBackend(c.ZAPBackendAddr) {
 		return fmt.Errorf("%w: fleet SQL_ZAP_BACKEND_ADDR requires a numeric loopback IP and port", ErrInvalidConfig)
 	}
 	if c.ZAPPQListen != "" {
-		if c.ZAPTLSCert == "" || c.ZAPTLSKey == "" {
-			return fmt.Errorf("%w: SQL_ZAP_PQ_LISTEN requires SQL_ZAP_TLS_CERT and SQL_ZAP_TLS_KEY (zero plaintext fallback)", ErrInvalidConfig)
+		if c.ZAPTLSCert == "" || c.ZAPTLSKey == "" || c.ZAPTLSCA == "" {
+			return fmt.Errorf("%w: SQL_ZAP_PQ_LISTEN requires SQL_ZAP_TLS_CERT, SQL_ZAP_TLS_KEY, and SQL_ZAP_TLS_CA (zero plaintext or one-way TLS fallback)", ErrInvalidConfig)
 		}
 		if strings.TrimSpace(c.ZAPBackendAddr) == "" {
 			return fmt.Errorf("%w: SQL_ZAP_BACKEND_ADDR must not be empty when SQL_ZAP_PQ_LISTEN is set", ErrInvalidConfig)
@@ -364,85 +341,55 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// BuildKineConfig builds a kine.Config from Config, enforcing Pure-PQ TLS 1.3
-// (MLKEM1024 + ML-DSA) when SQL_HA_PURE_PQ=true or ML-DSA certs are configured,
-// or PQ-TLS (MLKEM1024 / X25519MLKEM768) otherwise, failing closed when
-// HARequirePQ or HAPurePQ is true without TLS cert/CA materials.
+// BuildKineConfig builds a kine.Config from Config, unconditionally enforcing
+// strict Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA-65 leaf / ML-DSA-65/87 CA).
+// Fails closed if cert, key, or CA are missing or non-ML-DSA-65.
 func BuildKineConfig(cfg Config) (kine.Config, error) {
 	if (cfg.HATLSCert != "") != (cfg.HATLSKey != "") {
 		return kine.Config{}, fmt.Errorf("%w: SQL_HA_TLS_CERT and SQL_HA_TLS_KEY must both be set", ErrInvalidConfig)
 	}
-	var baseTLS *tls.Config
-	hasCertOrCA := false
-	allMLDSA := true
-	if cfg.HATLSCert != "" || cfg.HATLSCA != "" {
-		baseTLS = &tls.Config{}
-		if cfg.HATLSCert != "" {
-			cert, err := tls.LoadX509KeyPair(cfg.HATLSCert, cfg.HATLSKey)
-			if err != nil {
-				return kine.Config{}, fmt.Errorf("%w: load SQL_HA_TLS_CERT/KEY: %v", ErrInvalidConfig, err)
-			}
-			certMLDSA, err := certChainIsMLDSA(&cert)
-			if err != nil {
-				return kine.Config{}, fmt.Errorf("%w: inspect SQL_HA_TLS_CERT: %v", ErrInvalidConfig, err)
-			}
-			hasCertOrCA = true
-			if !certMLDSA {
-				allMLDSA = false
-			}
-			baseTLS.Certificates = []tls.Certificate{cert}
-		}
-		if cfg.HATLSCA != "" {
-			pool, caMLDSA, err := loadCertPoolWithPQCheck(cfg.HATLSCA, cfg.fleetPQ)
-			if err != nil {
-				return kine.Config{}, fmt.Errorf("%w: load SQL_HA_TLS_CA: %v", ErrInvalidConfig, err)
-			}
-			hasCertOrCA = true
-			if !caMLDSA {
-				allMLDSA = false
-			}
-			baseTLS.RootCAs = pool
-		}
-	} else if cfg.HARequirePQ || cfg.HAPurePQ {
-		return kine.Config{}, fmt.Errorf("%w: %w: SQL_HA_REQUIRE_PQ/SQL_HA_PURE_PQ requires SQL_HA_TLS_CA or SQL_HA_TLS_CERT/SQL_HA_TLS_KEY",
+	if cfg.HATLSCert == "" || cfg.HATLSKey == "" || cfg.HATLSCA == "" {
+		return kine.Config{}, fmt.Errorf("%w: %w: Pure-PQ mTLS 1.3 requires SQL_HA_TLS_CA, SQL_HA_TLS_CERT, and SQL_HA_TLS_KEY",
 			ErrInvalidConfig, kine.ErrPQConfigRequired)
 	}
-
-	purePQ := hasCertOrCA && allMLDSA
-	if cfg.haPurePQSet {
-		purePQ = cfg.HAPurePQ
-	} else if cfg.HAPurePQ {
-		purePQ = true
+	cert, err := tls.LoadX509KeyPair(cfg.HATLSCert, cfg.HATLSKey)
+	if err != nil {
+		return kine.Config{}, fmt.Errorf("%w: load SQL_HA_TLS_CERT/KEY: %v", ErrInvalidConfig, err)
 	}
-
-	if cfg.fleetPQ {
-		if err := enforceFleetIdentity(baseTLS, false); err != nil {
-			return kine.Config{}, fmt.Errorf("%w: Kine: %w", ErrInvalidConfig, err)
-		}
-		purePQ = true
+	certMLDSA, err := certChainIsMLDSA(&cert)
+	if err != nil {
+		return kine.Config{}, fmt.Errorf("%w: inspect SQL_HA_TLS_CERT: %v", ErrInvalidConfig, err)
 	}
-	if purePQ {
-		if baseTLS == nil {
-			return kine.Config{}, fmt.Errorf("%w: %w: SQL_HA_PURE_PQ=true requires SQL_HA_TLS_CA or SQL_HA_TLS_CERT/SQL_HA_TLS_KEY",
-				ErrInvalidConfig, kine.ErrPQConfigRequired)
-		}
-		if hasCertOrCA && !allMLDSA {
-			return kine.Config{}, fmt.Errorf("%w: %w: %w: SQL_HA_PURE_PQ=true rejects non-ML-DSA certificates",
-				ErrInvalidConfig, transport.ErrPurePQRequired, kine.ErrNonPQCertificate)
-		}
-		baseTLS = kine.PurePQTLSConfig(baseTLS)
-	} else if baseTLS != nil {
-		baseTLS = kine.PQTLSConfig(baseTLS)
+	if !certMLDSA {
+		return kine.Config{}, fmt.Errorf("%w: %w: %w: SQL_HA_TLS_CERT must use FIPS 204 ML-DSA-65 leaf / ML-DSA-65/87 issuer",
+			ErrInvalidConfig, transport.ErrPurePQRequired, kine.ErrNonPQCertificate)
+	}
+	pool, caMLDSA, err := loadCertPoolWithPQCheck(cfg.HATLSCA)
+	if err != nil {
+		return kine.Config{}, fmt.Errorf("%w: %w: %w: load SQL_HA_TLS_CA: %v",
+			ErrInvalidConfig, transport.ErrPurePQRequired, kine.ErrNonPQCertificate, err)
+	}
+	if !caMLDSA {
+		return kine.Config{}, fmt.Errorf("%w: %w: %w: SQL_HA_TLS_CA must use FIPS 204 ML-DSA-65/87 CA certificates",
+			ErrInvalidConfig, transport.ErrPurePQRequired, kine.ErrNonPQCertificate)
+	}
+	baseTLS := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		RootCAs:      pool,
+	}
+	if err := enforceFleetIdentity(baseTLS, false); err != nil {
+		return kine.Config{}, fmt.Errorf("%w: %w: %w: Kine: %v",
+			ErrInvalidConfig, transport.ErrPurePQRequired, kine.ErrNonPQCertificate, err)
 	}
 	return kine.Config{
 		Endpoints: cfg.HAEndpoints,
-		TLSConfig: baseTLS,
-		RequirePQ: cfg.HARequirePQ || purePQ,
-		PurePQ:    purePQ,
+		TLSConfig: kine.PurePQTLSConfig(baseTLS),
+		RequirePQ: true,
+		PurePQ:    true,
 	}, nil
 }
 
-func loadCertPoolWithPQCheck(caPath string, fleet bool) (*x509.CertPool, bool, error) {
+func loadCertPoolWithPQCheck(caPath string) (*x509.CertPool, bool, error) {
 	pemBytes, err := os.ReadFile(caPath)
 	if err != nil {
 		return nil, false, err
@@ -451,7 +398,7 @@ func loadCertPoolWithPQCheck(caPath string, fleet bool) (*x509.CertPool, bool, e
 	if !pool.AppendCertsFromPEM(pemBytes) {
 		return nil, false, fmt.Errorf("no valid PEM certificates in %q", caPath)
 	}
-	allMLDSA, count, err := parseMLDSACAPEM(pemBytes, fleet)
+	allMLDSA, count, err := parseMLDSACAPEM(pemBytes)
 	if err != nil {
 		return nil, false, err
 	}
@@ -461,7 +408,7 @@ func loadCertPoolWithPQCheck(caPath string, fleet bool) (*x509.CertPool, bool, e
 	return pool, allMLDSA, nil
 }
 
-func parseMLDSACAPEM(pemBytes []byte, fleet bool) (allMLDSA bool, count int, err error) {
+func parseMLDSACAPEM(pemBytes []byte) (allMLDSA bool, count int, err error) {
 	allMLDSA = true
 	rest := pemBytes
 	for {
@@ -477,11 +424,8 @@ func parseMLDSACAPEM(pemBytes []byte, fleet bool) (allMLDSA bool, count int, err
 		if err != nil {
 			return false, count, err
 		}
-		if fleet && !fleetCert(parsed, true) {
-			return false, count, errors.New("fleet trust bundle requires ML-DSA-65/87 CAs")
-		}
 		count++
-		if !transport.IsPQCert(parsed) {
+		if !fleetCert(parsed, true) {
 			allMLDSA = false
 		}
 	}

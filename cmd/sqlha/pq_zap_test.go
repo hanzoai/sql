@@ -232,7 +232,7 @@ func TestPQZAPConfigFailFastWithoutTLS(t *testing.T) {
 
 func TestPQZAPProxyPrimaryPositiveAndGracefulDrain(t *testing.T) {
 	ctx := context.Background()
-	pki := generateTestPKI(t)
+	pki := generateMLDSA65PKI(t)
 	backendAddr, stopBackend := startLoopbackZAPEchoBackend(t)
 	defer stopBackend()
 
@@ -259,6 +259,9 @@ func TestPQZAPProxyPrimaryPositiveAndGracefulDrain(t *testing.T) {
 		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
 		"SQL_USER":             "hanzo",
 		"SQL_REPLICATION_USER": "replicator",
+		"SQL_HA_TLS_CA":        pki.caCertPath,
+		"SQL_HA_TLS_CERT":      pki.clientCertPath,
+		"SQL_HA_TLS_KEY":       pki.clientKeyPath,
 		"SQL_ZAP_PQ_LISTEN":    "127.0.0.1:0",
 		"SQL_ZAP_BACKEND_ADDR": backendAddr,
 		"SQL_ZAP_TLS_CERT":     pki.serverCertPath,
@@ -269,8 +272,8 @@ func TestPQZAPProxyPrimaryPositiveAndGracefulDrain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfigFromEnv: %v", err)
 	}
-	if !cfg.ZAPRequireClientCert {
-		t.Fatalf("expected ZAPRequireClientCert=true when SQL_ZAP_TLS_CA is provided")
+	if !cfg.ZAPRequireClientCert || !cfg.ZAPPurePQ {
+		t.Fatalf("expected unconditional Pure-PQ mTLS 1.3 defaults, got %+v", cfg)
 	}
 	serverTLS, err := BuildZAPServerTLSConfig(cfg)
 	if err != nil {
@@ -288,25 +291,25 @@ func TestPQZAPProxyPrimaryPositiveAndGracefulDrain(t *testing.T) {
 	}
 	proxy.Start()
 
-	// Positive PQ mTLS client using transport.PQTLSConfig.
-	clientTLS := transport.PQTLSConfig(&tls.Config{
+	// Positive Pure-PQ mTLS 1.3 client (MLKEM1024 + ML-DSA-65).
+	clientTLS := transport.PurePQTLSConfig(&tls.Config{
 		ServerName:   "localhost",
 		RootCAs:      pki.rootPool,
 		Certificates: []tls.Certificate{pki.clientCert},
 	})
 	conn, err := tls.Dial("tcp", proxy.Addr().String(), clientTLS)
 	if err != nil {
-		t.Fatalf("PQ TLS dial failed: %v", err)
+		t.Fatalf("Pure-PQ TLS dial failed: %v", err)
 	}
 
 	st := conn.ConnectionState()
-	if err := transport.VerifyPQTLSState(&st); err != nil {
+	if err := transport.VerifyPurePQTLSState(&st); err != nil {
 		_ = conn.Close()
-		t.Fatalf("VerifyPQTLSState failed: %v", err)
+		t.Fatalf("VerifyPurePQTLSState failed: %v", err)
 	}
-	if st.Version != tls.VersionTLS13 || (st.CurveID != tls.MLKEM1024 && st.CurveID != tls.X25519MLKEM768) {
+	if st.Version != tls.VersionTLS13 || st.CurveID != tls.MLKEM1024 {
 		_ = conn.Close()
-		t.Fatalf("expected TLS 1.3 + MLKEM1024/X25519MLKEM768, got version=0x%04x curve=%v", st.Version, st.CurveID)
+		t.Fatalf("expected TLS 1.3 + MLKEM1024, got version=0x%04x curve=%v", st.Version, st.CurveID)
 	}
 
 	// Round-trip ZAP frame payload cleanly through proxy to loopback backend.
@@ -321,8 +324,8 @@ func TestPQZAPProxyPrimaryPositiveAndGracefulDrain(t *testing.T) {
 		t.Fatalf("payload mismatch: got %q, want %q", got, want)
 	}
 
-	// Verify mTLS rejects PQ client without client certificate.
-	noCertTLS := transport.PQTLSConfig(&tls.Config{
+	// Verify mTLS rejects Pure-PQ client without client certificate.
+	noCertTLS := transport.PurePQTLSConfig(&tls.Config{
 		ServerName: "localhost",
 		RootCAs:    pki.rootPool,
 	})
@@ -331,7 +334,7 @@ func TestPQZAPProxyPrimaryPositiveAndGracefulDrain(t *testing.T) {
 		_ = badConn.SetDeadline(time.Now().Add(2 * time.Second))
 		if _, rerr := roundTripZAPFrame(badConn, want); rerr == nil {
 			_ = badConn.Close()
-			t.Fatalf("expected mTLS proxy to reject PQ client without client certificate")
+			t.Fatalf("expected mTLS proxy to reject client without client certificate")
 		}
 		_ = badConn.Close()
 	}
@@ -353,7 +356,7 @@ func TestPQZAPProxyPrimaryPositiveAndGracefulDrain(t *testing.T) {
 
 func TestPQZAPProxyRejectsClassicalOnlyClients(t *testing.T) {
 	ctx := context.Background()
-	pki := generateTestPKI(t)
+	pki := generateMLDSA65PKI(t)
 	backendAddr, stopBackend := startLoopbackZAPEchoBackend(t)
 	defer stopBackend()
 
@@ -371,6 +374,8 @@ func TestPQZAPProxyRejectsClassicalOnlyClients(t *testing.T) {
 		BackendAddr: backendAddr,
 		TLSConfig: &tls.Config{
 			Certificates: []tls.Certificate{pki.serverCert},
+			ClientCAs:    pki.rootPool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
 		},
 		Authorizer: sup,
 	})
@@ -387,6 +392,7 @@ func TestPQZAPProxyRejectsClassicalOnlyClients(t *testing.T) {
 		{name: "X25519-only", curves: []tls.CurveID{tls.X25519}},
 		{name: "P256-only", curves: []tls.CurveID{tls.CurveP256}},
 		{name: "X25519+P256", curves: []tls.CurveID{tls.X25519, tls.CurveP256}},
+		{name: "Hybrid-X25519MLKEM768", curves: []tls.CurveID{tls.X25519MLKEM768}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -395,12 +401,13 @@ func TestPQZAPProxyRejectsClassicalOnlyClients(t *testing.T) {
 				MaxVersion:       tls.VersionTLS13,
 				ServerName:       "localhost",
 				RootCAs:          pki.rootPool,
+				Certificates:     []tls.Certificate{pki.clientCert},
 				CurvePreferences: tc.curves,
 			}
 			conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", proxy.Addr().String(), classicalCfg)
 			if err == nil {
 				_ = conn.Close()
-				t.Fatalf("SECURITY VIOLATION: classical-only client (%s) was accepted by PQ ZAP listener", tc.name)
+				t.Fatalf("SECURITY VIOLATION: non-MLKEM1024 client (%s) was accepted by Pure-PQ ZAP listener", tc.name)
 			}
 		})
 	}
@@ -408,7 +415,7 @@ func TestPQZAPProxyRejectsClassicalOnlyClients(t *testing.T) {
 
 func TestPQZAPProxyRejectsStandbyAndDemotedSupervisor(t *testing.T) {
 	ctx := context.Background()
-	pki := generateTestPKI(t)
+	pki := generateMLDSA65PKI(t)
 	backendAddr, stopBackend := startLoopbackZAPEchoBackend(t)
 	defer stopBackend()
 
@@ -438,9 +445,13 @@ func TestPQZAPProxyRejectsStandbyAndDemotedSupervisor(t *testing.T) {
 	}
 
 	standbyProxy, err := NewPQZAPProxy(PQZAPConfig{
-		ListenAddr:         "127.0.0.1:0",
-		BackendAddr:        backendAddr,
-		TLSConfig:          &tls.Config{Certificates: []tls.Certificate{pki.serverCert}},
+		ListenAddr:  "127.0.0.1:0",
+		BackendAddr: backendAddr,
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			ClientCAs:    pki.rootPool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+		},
 		Authorizer:         standbySup,
 		FenceCheckInterval: 25 * time.Millisecond,
 	})
@@ -450,9 +461,10 @@ func TestPQZAPProxyRejectsStandbyAndDemotedSupervisor(t *testing.T) {
 	standbyProxy.Start()
 	defer standbyProxy.Close()
 
-	pqClientTLS := transport.PQTLSConfig(&tls.Config{
-		ServerName: "localhost",
-		RootCAs:    pki.rootPool,
+	pqClientTLS := transport.PurePQTLSConfig(&tls.Config{
+		ServerName:   "localhost",
+		RootCAs:      pki.rootPool,
+		Certificates: []tls.Certificate{pki.clientCert},
 	})
 	if conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", standbyProxy.Addr().String(), pqClientTLS); err == nil {
 		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
@@ -464,8 +476,8 @@ func TestPQZAPProxyRejectsStandbyAndDemotedSupervisor(t *testing.T) {
 	}
 
 	// 2. Primary supervisor that gets demoted on Quasar quorum loss:
-	//    - Active PQ connection is severed immediately
-	//    - New PQ connections are refused fail-closed.
+	//    - Active Pure-PQ connection is severed immediately
+	//    - New Pure-PQ connections are refused fail-closed.
 	store2 := lease.NewMemoryStore("quasar-2")
 	primarySup, err := NewSupervisor(baseTestConfig("sql-0", "10.0.0.10:5432"), store2, newMockSQL(false, "0/0"), &mockProcessController{}, SupervisorOptions{
 		Now: func() time.Time { return now },
@@ -478,9 +490,13 @@ func TestPQZAPProxyRejectsStandbyAndDemotedSupervisor(t *testing.T) {
 	}
 
 	primaryProxy, err := NewPQZAPProxy(PQZAPConfig{
-		ListenAddr:         "127.0.0.1:0",
-		BackendAddr:        backendAddr,
-		TLSConfig:          &tls.Config{Certificates: []tls.Certificate{pki.serverCert}},
+		ListenAddr:  "127.0.0.1:0",
+		BackendAddr: backendAddr,
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			ClientCAs:    pki.rootPool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+		},
 		Authorizer:         primarySup,
 		FenceCheckInterval: 25 * time.Millisecond,
 	})
@@ -791,15 +807,22 @@ func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndKine(t *testing.T) {
 		_ = conn.Close()
 	}
 
-	// 5. NEGATIVE: Explicit SQL_ZAP_PURE_PQ=true and NewPQZAPProxy(PurePQ: true) reject ECDSA P-256 server certs.
+	// 5. NEGATIVE: Unconditional Pure-PQ rejects ECDSA P-256 server certs and one-way TLS (missing CA) without any env flag.
 	if _, err := NewPQZAPProxy(PQZAPConfig{
 		ListenAddr:  "127.0.0.1:0",
 		BackendAddr: backendAddr,
-		TLSConfig:   &tls.Config{Certificates: []tls.Certificate{ecdsaPKI.serverCert}},
-		PurePQ:      true,
+		TLSConfig:   &tls.Config{Certificates: []tls.Certificate{ecdsaPKI.serverCert}, ClientCAs: ecdsaPKI.rootPool},
 		Authorizer:  sup,
 	}); !errors.Is(err, transport.ErrPurePQRequired) {
-		t.Fatalf("NewPQZAPProxy(PurePQ=true, ECDSA) = %v, want transport.ErrPurePQRequired", err)
+		t.Fatalf("NewPQZAPProxy(ECDSA) = %v, want transport.ErrPurePQRequired", err)
+	}
+	if _, err := NewPQZAPProxy(PQZAPConfig{
+		ListenAddr:  "127.0.0.1:0",
+		BackendAddr: backendAddr,
+		TLSConfig:   &tls.Config{Certificates: []tls.Certificate{pki.serverCert}}, // missing ClientCAs (one-way TLS)
+		Authorizer:  sup,
+	}); !errors.Is(err, transport.ErrPurePQRequired) {
+		t.Fatalf("NewPQZAPProxy(no ClientCAs) = %v, want transport.ErrPurePQRequired", err)
 	}
 
 	badZAPEnv := map[string]string{
@@ -807,23 +830,26 @@ func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndKine(t *testing.T) {
 		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
 		"SQL_USER":             "hanzo",
 		"SQL_REPLICATION_USER": "replicator",
+		"SQL_HA_TLS_CA":        pki.caCertPath,
+		"SQL_HA_TLS_CERT":      pki.clientCertPath,
+		"SQL_HA_TLS_KEY":       pki.clientKeyPath,
 		"SQL_ZAP_PQ_LISTEN":    "127.0.0.1:0",
 		"SQL_ZAP_TLS_CERT":     ecdsaPKI.serverCertPath,
 		"SQL_ZAP_TLS_KEY":      ecdsaPKI.serverKeyPath,
-		"SQL_ZAP_PURE_PQ":      "true",
+		"SQL_ZAP_TLS_CA":       ecdsaPKI.caCertPath,
 	}
 	badZAPCfg, err := LoadConfigFromEnv(func(k string) string { return badZAPEnv[k] }, nil)
 	if err != nil {
-		t.Fatalf("LoadConfigFromEnv(SQL_ZAP_PURE_PQ=true): %v", err)
+		t.Fatalf("LoadConfigFromEnv(ECDSA): %v", err)
 	}
 	if _, err := BuildZAPServerTLSConfig(badZAPCfg); !errors.Is(err, transport.ErrPurePQRequired) {
-		t.Fatalf("BuildZAPServerTLSConfig(SQL_ZAP_PURE_PQ=true, ECDSA) = %v, want ErrPurePQRequired", err)
+		t.Fatalf("BuildZAPServerTLSConfig(ECDSA) = %v, want ErrPurePQRequired", err)
 	}
 
-	// 6. Kine Pure-PQ: auto-detected on ML-DSA certs, explicit SQL_HA_PURE_PQ=true fails closed on nil TLS & ECDSA.
+	// 6. Kine Pure-PQ: unconditional on ML-DSA-65 certs; missing TLS or ECDSA certs fail closed without any env flag.
 	kineCfg, err := BuildKineConfig(cfg)
 	if err != nil {
-		t.Fatalf("BuildKineConfig(ML-DSA auto): %v", err)
+		t.Fatalf("BuildKineConfig(ML-DSA): %v", err)
 	}
 	if !kineCfg.PurePQ || !kineCfg.RequirePQ {
 		t.Fatalf("expected kineCfg PurePQ=true RequirePQ=true, got %+v", kineCfg)
@@ -836,35 +862,33 @@ func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndKine(t *testing.T) {
 		t.Fatalf("expected Pure-PQ kine.Store TLSConfig [MLKEM1024], got %+v", gotTLS)
 	}
 
-	// Explicit SQL_HA_PURE_PQ=true without TLS MUST fail closed with kine.ErrPQConfigRequired.
+	// Missing HA TLS MUST fail closed unconditionally with kine.ErrPQConfigRequired.
 	noTLSEnv := map[string]string{
 		"SQL_NODE_ID":          "sql-notls",
 		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
 		"SQL_USER":             "hanzo",
 		"SQL_REPLICATION_USER": "replicator",
-		"SQL_HA_PURE_PQ":       "true",
 	}
 	if _, err := LoadConfigFromEnv(func(k string) string { return noTLSEnv[k] }, nil); !errors.Is(err, kine.ErrPQConfigRequired) {
-		t.Fatalf("LoadConfigFromEnv(SQL_HA_PURE_PQ=true, no TLS) = %v, want kine.ErrPQConfigRequired", err)
+		t.Fatalf("LoadConfigFromEnv(no HA TLS) = %v, want kine.ErrPQConfigRequired", err)
 	}
 
-	// Explicit SQL_HA_PURE_PQ=true with ECDSA P-256 certs MUST fail closed.
+	// ECDSA P-256 HA certs MUST fail closed unconditionally.
 	ecdsaHAEnv := map[string]string{
 		"SQL_NODE_ID":          "sql-ecdsa",
 		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
 		"SQL_USER":             "hanzo",
 		"SQL_REPLICATION_USER": "replicator",
-		"SQL_HA_PURE_PQ":       "true",
 		"SQL_HA_TLS_CA":        ecdsaPKI.caCertPath,
 		"SQL_HA_TLS_CERT":      ecdsaPKI.clientCertPath,
 		"SQL_HA_TLS_KEY":       ecdsaPKI.clientKeyPath,
 	}
 	ecdsaHACfg, err := LoadConfigFromEnv(func(k string) string { return ecdsaHAEnv[k] }, nil)
 	if err != nil {
-		t.Fatalf("LoadConfigFromEnv(SQL_HA_PURE_PQ=true, ECDSA): %v", err)
+		t.Fatalf("LoadConfigFromEnv(ECDSA HA): %v", err)
 	}
 	if _, err := BuildKineConfig(ecdsaHACfg); !errors.Is(err, transport.ErrPurePQRequired) || !errors.Is(err, kine.ErrNonPQCertificate) {
-		t.Fatalf("BuildKineConfig(SQL_HA_PURE_PQ=true, ECDSA) = %v, want ErrPurePQRequired+ErrNonPQCertificate", err)
+		t.Fatalf("BuildKineConfig(ECDSA) = %v, want ErrPurePQRequired+ErrNonPQCertificate", err)
 	}
 }
 
@@ -895,11 +919,18 @@ func TestFleetEnvBuilders(t *testing.T) {
 	if _, err := LoadConfigFromEnv(get, nil); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("opt-out: %v", err)
 	}
+	// Even without HANZO_PQ_CRYPTO_SUITE, downgrade toggles MUST fail closed!
 	delete(env, "HANZO_PQ_CRYPTO_SUITE")
-	env["SQL_ZAP_BACKEND_ADDR"] = "sql.svc:9652"
-	cfg, err = LoadConfigFromEnv(get, nil)
-	if err != nil || cfg.ZAPRequireClientCert {
-		t.Fatalf("standalone opt-out changed: %v", err)
+	if _, err := LoadConfigFromEnv(get, nil); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("downgrade toggle SQL_ZAP_REQUIRE_CLIENT_CERT=false must fail closed even without HANZO_PQ_CRYPTO_SUITE")
+	}
+	delete(env, "SQL_ZAP_REQUIRE_CLIENT_CERT")
+	for _, flag := range []string{"SQL_ZAP_PURE_PQ", "SQL_HA_PURE_PQ", "HANZO_HA_PURE_PQ", "SQL_HA_REQUIRE_PQ"} {
+		env[flag] = "false"
+		if _, err := LoadConfigFromEnv(get, nil); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("%s=false must fail closed", flag)
+		}
+		delete(env, flag)
 	}
 }
 
