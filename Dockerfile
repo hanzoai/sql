@@ -75,6 +75,7 @@ for path in ("src/backend/libpq/be-secure-openssl.c", "src/interfaces/libpq/fe-s
 PY
 grep -q 'case NID_undef:' src/backend/libpq/be-secure-openssl.c
 grep -q 'case NID_undef:' src/interfaces/libpq/fe-secure-openssl.c
+EXTRA_VER="$(/usr/lib/postgresql/${PG_MAJOR}/bin/postgres --version | sed -E 's/^postgres \(PostgreSQL\) [0-9.]+//')"
 ./configure \
   --prefix=/usr \
   --bindir="/usr/lib/postgresql/${PG_MAJOR}/bin" \
@@ -82,7 +83,7 @@ grep -q 'case NID_undef:' src/interfaces/libpq/fe-secure-openssl.c
   --datadir="/usr/share/postgresql/${PG_MAJOR}" \
   --sysconfdir=/etc/postgresql-common \
   --includedir=/usr/include/postgresql \
-  --with-extra-version=" (Hanzo 19.0.3 PQ-SCRAM)" \
+  --with-extra-version="${EXTRA_VER}" \
   --enable-nls \
   --with-openssl \
   --with-icu \
