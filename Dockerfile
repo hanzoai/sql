@@ -75,8 +75,8 @@ for path in ("src/backend/libpq/be-secure-openssl.c", "src/interfaces/libpq/fe-s
 PY
 grep -q 'case NID_undef:' src/backend/libpq/be-secure-openssl.c
 grep -q 'case NID_undef:' src/interfaces/libpq/fe-secure-openssl.c
-sed -i 's|#define DEFAULT_PGSOCKET_DIR "/tmp"|#define DEFAULT_PGSOCKET_DIR "/var/run/postgresql"|' src/include/pg_config_manual.h
-grep -q '#define DEFAULT_PGSOCKET_DIR "/var/run/postgresql"' src/include/pg_config_manual.h
+sed -Ei 's|^(#define DEFAULT_PGSOCKET_DIR[[:space:]]+)"/tmp"|\1"/var/run/postgresql"|' src/include/pg_config_manual.h
+grep -Eq '^#define DEFAULT_PGSOCKET_DIR[[:space:]]+"/var/run/postgresql"' src/include/pg_config_manual.h
 EXTRA_VER="$(/usr/lib/postgresql/${PG_MAJOR}/bin/postgres --version | sed -E 's/^postgres \(PostgreSQL\) [0-9.]+//')"
 ./configure \
   --prefix=/usr \
