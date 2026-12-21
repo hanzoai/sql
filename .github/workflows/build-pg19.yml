@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Image tag to publish (default 19.0.2)
+        description: Image tag to publish (default 19.0.3)
         required: false
-        default: "19.0.2"
+        default: "19.0.3"
 
 permissions:
   contents: read
@@ -54,7 +54,7 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           load: ${{ github.event_name == 'pull_request' }}
           tags: |
-            ghcr.io/hanzoai/sql:${{ inputs.tag || '19.0.2' }}-${{ matrix.arch }}
+            ghcr.io/hanzoai/sql:${{ inputs.tag || '19.0.3' }}-${{ matrix.arch }}
             ghcr.io/hanzoai/sql:sha-${{ github.sha }}-${{ matrix.arch }}
           secrets: |
             gh_token=${{ secrets.GH_PAT }}
@@ -109,7 +109,7 @@ jobs:
 
       - name: Create and push multi-arch OCI manifest index
         run: |
-          TAG="${{ inputs.tag || '19.0.2' }}"
+          TAG="${{ inputs.tag || '19.0.3' }}"
           SHORT="${GITHUB_SHA::7}"
           docker buildx imagetools create \
             -t "ghcr.io/hanzoai/sql:${TAG}" \
