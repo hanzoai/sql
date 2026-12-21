@@ -2296,13 +2296,16 @@ be_tls_get_certificate_hash(Port *port, size_t *len)
 	/*
 	 * The TLS server's certificate bytes need to be hashed with SHA-256 if
 	 * its signature algorithm is MD5 or SHA-1 as per RFC 5929
-	 * (https://tools.ietf.org/html/rfc5929#section-4.1).  If something else
+	 * (https://tools.ietf.org/html/rfc5929#section-4.1), or if the signature
+	 * algorithm has no separate external hash OID (NID_undef, e.g. ML-DSA-44/
+	 * 65/87 per FIPS 204 or Ed25519/Ed448 per RFC 8410).  If something else
 	 * is used, the same hash as the signature algorithm is used.
 	 */
 	switch (algo_nid)
 	{
 		case NID_md5:
 		case NID_sha1:
+		case NID_undef:
 			algo_type = EVP_sha256();
 			break;
 		default:
