@@ -56,12 +56,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libselinux1-dev \
     && rm -rf /var/lib/apt/lists/*
 
-RUN set -eux; \
-    mkdir -p /tmp/pgsrc /out; \
-    curl -fsSL "https://ftp.postgresql.org/pub/source/v${PG_VERSION}/postgresql-${PG_VERSION}.tar.bz2" \
-      | tar xj -C /tmp/pgsrc --strip-components=1; \
-    cd /tmp/pgsrc; \
-    python3 - <<'PY'
+RUN <<'EOF'
+set -eux
+mkdir -p /tmp/pgsrc /out
+curl -fsSL "https://ftp.postgresql.org/pub/source/v${PG_VERSION}/postgresql-${PG_VERSION}.tar.bz2" \
+  | tar xj -C /tmp/pgsrc --strip-components=1
+cd /tmp/pgsrc
+python3 - <<'PY'
 for path in ("src/backend/libpq/be-secure-openssl.c", "src/interfaces/libpq/fe-secure-openssl.c"):
     with open(path, "r") as f:
         src = f.read()
@@ -72,41 +73,42 @@ for path in ("src/backend/libpq/be-secure-openssl.c", "src/interfaces/libpq/fe-s
         f.write(src.replace(target, repl, 1))
     print(f"Patched {path} (NID_undef -> EVP_sha256)")
 PY
-    grep -q 'case NID_undef:' src/backend/libpq/be-secure-openssl.c; \
-    grep -q 'case NID_undef:' src/interfaces/libpq/fe-secure-openssl.c; \
-    ./configure \
-      --prefix=/usr \
-      --bindir="/usr/lib/postgresql/${PG_MAJOR}/bin" \
-      --libdir="/usr/lib/postgresql/${PG_MAJOR}/lib" \
-      --datadir="/usr/share/postgresql/${PG_MAJOR}" \
-      --sysconfdir=/etc/postgresql-common \
-      --includedir=/usr/include/postgresql \
-      --with-extra-version=" (Hanzo 19.0.3 PQ-SCRAM)" \
-      --enable-nls \
-      --with-openssl \
-      --with-icu \
-      --with-gssapi \
-      --with-ldap \
-      --with-pam \
-      --with-libxml \
-      --with-libxslt \
-      --with-lz4 \
-      --with-zstd \
-      --with-liburing \
-      --with-systemd \
-      --with-libnuma \
-      --with-uuid=e2fs \
-      --with-system-tzdata=/usr/share/zoneinfo \
-      --with-pgport=5432 \
-      --disable-rpath; \
-    make -j"$(nproc)" -C src/backend generated-headers; \
-    make -j"$(nproc)" -C src/port; \
-    make -j"$(nproc)" -C src/common; \
-    make -j"$(nproc)" -C src/backend postgres; \
-    make -j"$(nproc)" -C src/interfaces/libpq; \
-    install -m 0755 src/backend/postgres /out/postgres; \
-    install -m 0644 src/interfaces/libpq/libpq.so.5.* /out/libpq.so.5.19; \
-    rm -rf /tmp/pgsrc
+grep -q 'case NID_undef:' src/backend/libpq/be-secure-openssl.c
+grep -q 'case NID_undef:' src/interfaces/libpq/fe-secure-openssl.c
+./configure \
+  --prefix=/usr \
+  --bindir="/usr/lib/postgresql/${PG_MAJOR}/bin" \
+  --libdir="/usr/lib/postgresql/${PG_MAJOR}/lib" \
+  --datadir="/usr/share/postgresql/${PG_MAJOR}" \
+  --sysconfdir=/etc/postgresql-common \
+  --includedir=/usr/include/postgresql \
+  --with-extra-version=" (Hanzo 19.0.3 PQ-SCRAM)" \
+  --enable-nls \
+  --with-openssl \
+  --with-icu \
+  --with-gssapi \
+  --with-ldap \
+  --with-pam \
+  --with-libxml \
+  --with-libxslt \
+  --with-lz4 \
+  --with-zstd \
+  --with-liburing \
+  --with-systemd \
+  --with-libnuma \
+  --with-uuid=e2fs \
+  --with-system-tzdata=/usr/share/zoneinfo \
+  --with-pgport=5432 \
+  --disable-rpath
+make -j"$(nproc)" -C src/backend generated-headers
+make -j"$(nproc)" -C src/port
+make -j"$(nproc)" -C src/common
+make -j"$(nproc)" -C src/backend postgres
+make -j"$(nproc)" -C src/interfaces/libpq
+install -m 0755 src/backend/postgres /out/postgres
+install -m 0644 src/interfaces/libpq/libpq.so.5.* /out/libpq.so.5.19
+rm -rf /tmp/pgsrc
+EOF
 
 # Stage 2: Compile extensions against GA PostgreSQL 19 on Debian 13 (trixie, OpenSSL 3.5+ ML-KEM)
 FROM postgres:${PG_MAJOR}-trixie AS builder
@@ -315,15 +317,15 @@ RUN ln -sf "/usr/lib/postgresql/${PG_MAJOR}/bin/postgres" /usr/local/bin/sqld \
          -keyout "$TDIR/tls/server.key" -out "$TDIR/tls/server.crt" 2>/dev/null; \
        chown postgres:postgres "$TDIR/tls/server.key" "$TDIR/tls/server.crt"; \
        chmod 0600 "$TDIR/tls/server.key"; \
-       su - postgres -c "/usr/lib/postgresql/${PG_MAJOR}/bin/initdb -D '$TDIR/data' -U hanzo --auth-local=trust --auth-host=scram-sha-256 >/dev/null"; \
-       su - postgres -c "/usr/lib/postgresql/${PG_MAJOR}/bin/pg_ctl -D '$TDIR/data' -l '$TDIR/pg.log' \
-         -o \"-p 15432 -k '$TDIR' -c listen_addresses=127.0.0.1 -c ssl=on -c ssl_min_protocol_version=TLSv1.3 -c ssl_groups=X25519MLKEM768:MLKEM1024:X25519 -c ssl_cert_file='$TDIR/tls/server.crt' -c ssl_key_file='$TDIR/tls/server.key' -c password_encryption=scram-sha-256 -c shared_preload_libraries='vector,pg_cron,pg_documentdb_core,pg_documentdb,zap_fdw'\" start"; \
-       su - postgres -c "psql -h '$TDIR' -p 15432 -U hanzo -d postgres -v ON_ERROR_STOP=1 -c \"ALTER ROLE hanzo WITH PASSWORD 'pq-selftest-pass';\""; \
+       gosu postgres /usr/lib/postgresql/${PG_MAJOR}/bin/initdb -D "$TDIR/data" -U hanzo --auth-local=trust --auth-host=scram-sha-256 >/dev/null; \
+       gosu postgres /usr/lib/postgresql/${PG_MAJOR}/bin/pg_ctl -D "$TDIR/data" -l "$TDIR/pg.log" \
+         -o "-p 15432 -k $TDIR -c listen_addresses=127.0.0.1 -c ssl=on -c ssl_min_protocol_version=TLSv1.3 -c ssl_groups=X25519MLKEM768:MLKEM1024:X25519 -c ssl_cert_file=$TDIR/tls/server.crt -c ssl_key_file=$TDIR/tls/server.key -c password_encryption=scram-sha-256 -c shared_preload_libraries='vector,pg_cron,pg_documentdb_core,pg_documentdb,zap_fdw'" -w start; \
+       gosu postgres psql -h "$TDIR" -p 15432 -U hanzo -d postgres -v ON_ERROR_STOP=1 -c "ALTER ROLE hanzo WITH PASSWORD 'pq-selftest-pass';"; \
        PGPASSWORD='pq-selftest-pass' PGSSLMODE=require PGCHANNELBINDING=require \
          psql -h 127.0.0.1 -p 15432 -U hanzo -d postgres -XAt -v ON_ERROR_STOP=1 \
          -c "SELECT 'PQ_SCRAM_PLUS_OK', ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid();" \
          | tee /dev/stderr | grep -q 'PQ_SCRAM_PLUS_OK|t|TLSv1.3'; \
-       su - postgres -c "/usr/lib/postgresql/${PG_MAJOR}/bin/pg_ctl -D '$TDIR/data' -m fast stop"; \
+       gosu postgres /usr/lib/postgresql/${PG_MAJOR}/bin/pg_ctl -D "$TDIR/data" -m fast -w stop; \
        rm -rf "$TDIR"
 
 VOLUME /var/lib/postgresql/data
