@@ -114,18 +114,26 @@ case $out in 200*) check "a deferred trigger got a write past the fence: $out" ;
 
 # a commit waiting for a standby is cancelled: it is on this disk only
 sh lift.sh
+sql -c 'CREATE UNLOGGED TABLE u (i int)'
 sql -c "ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 (nobody)'" -c 'SELECT pg_reload_conf()' >/dev/null
 sleep 1
+# nothing to replicate, nothing to wait for
+out=$(zap '/exec INSERT INTO u VALUES (1)')
+case $out in 200*) ;; *) check "an unlogged write was not acknowledged: $out" ;; esac
 (sleep 2; sql -c "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE wait_event = 'SyncRep'" >/dev/null) &
 out=$(zap '/exec INSERT INTO t VALUES (4)')
 wait $!
-case $out in 200*) check "a cancelled wait was acknowledged: $out" ;; esac
+case $out in "000 closed") ;; *) check "a cancelled wait was not closed without a reply: $out" ;; esac
 
 # one client's setting does not reach the next
 sh lift.sh
 zap '/exec SET synchronous_commit = off' >/dev/null
 zap "/query SELECT current_setting('synchronous_commit') AS s" | grep -q '"on"' ||
   check "a client's SET reached the next request"
+sql -c 'CREATE ROLE other'
+zap '/exec SET SESSION AUTHORIZATION other' >/dev/null
+zap '/query SELECT session_user AS s' | grep -q '"other"' &&
+  check "a client's identity reached the next request"
 zap '/exec INSERT INTO t VALUES (3)' | grep -q '^200' || check "no write after the fence was lifted"
 
 [ $bad = 0 ] && echo "verify-fence: ok"

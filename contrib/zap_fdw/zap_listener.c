@@ -376,7 +376,7 @@ zap_reload(void)
     }
 }
 
-/* Whether the transaction being committed wrote anything. */
+/* Whether the commit being made is one that waits for a standby. */
 static bool zap_wrote = false;
 
 /*
@@ -389,9 +389,10 @@ zap_precommit(XactEvent event, void *arg)
 {
     if (event != XACT_EVENT_PRE_COMMIT)
         return;
-    zap_wrote = TransactionIdIsValid(GetTopTransactionIdIfAny());
-    if (!zap_wrote)
+    if (!TransactionIdIsValid(GetTopTransactionIdIfAny()))
         return;
+    /* As RecordTransactionCommit: unlogged-only writes do not wait. */
+    zap_wrote = XactLastRecEnd != 0;
     if (synchronous_commit < SYNCHRONOUS_COMMIT_REMOTE_FLUSH)
         SetConfigOption("synchronous_commit", "on", PGC_USERSET, PGC_S_SESSION);
     zap_reload();
@@ -439,6 +440,9 @@ zap_start(void)
     zap_reload();
     StartTransactionCommand();
     ResetAllOptions();
+    SetConfigOption("session_authorization",
+                    GetUserNameFromId(GetAuthenticatedUserId(), false),
+                    PGC_SUSET, PGC_S_SESSION);
     SetConfigOption("role", "none", PGC_SUSET, PGC_S_SESSION);
     CommitTransactionCommand();
     StartTransactionCommand();
