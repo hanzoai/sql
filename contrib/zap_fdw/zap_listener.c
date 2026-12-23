@@ -49,6 +49,10 @@
 #include "libpq/pqsignal.h"
 #include "postmaster/interrupt.h"
 #include "replication/syncrep.h"
+#include "replication/walsender_private.h"
+#include "access/transam.h"
+#include "access/xlog.h"
+#include "storage/lwlock.h"
 
 #include <signal.h>
 #include <fcntl.h>
@@ -372,10 +376,24 @@ zap_reload(void)
     }
 }
 
-/* A fenced server takes no more writes, whatever a session has SET. */
+/* Whether the transaction being committed wrote anything. */
+static bool zap_wrote = false;
+
+/*
+ * Runs for every commit a ZAP worker makes, after deferred triggers, so
+ * nothing a client wrote can undo it: the commit is synchronous, and a fenced
+ * server refuses it.
+ */
 static void
-zap_check_fence(void)
+zap_precommit(XactEvent event, void *arg)
 {
+    if (event != XACT_EVENT_PRE_COMMIT)
+        return;
+    zap_wrote = TransactionIdIsValid(GetTopTransactionIdIfAny());
+    if (!zap_wrote)
+        return;
+    if (synchronous_commit < SYNCHRONOUS_COMMIT_REMOTE_FLUSH)
+        SetConfigOption("synchronous_commit", "on", PGC_USERSET, PGC_S_SESSION);
     zap_reload();
     if (SyncRepStandbyNames && strstr(SyncRepStandbyNames, "hanzo_fenced"))
         ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
@@ -383,16 +401,32 @@ zap_check_fence(void)
 }
 
 /*
- * Commit, or refuse if fenced.  A ZAP commit is always synchronous, whatever
- * the client SET: a fence that lands after the check then leaves the commit
- * waiting for a standby that will never confirm it, unacknowledged.
+ * Commit, and report whether the commit may be acknowledged.  The wait for a
+ * standby can end early (a cancel, a terminate, the postmaster gone) and the
+ * commit still returns, so look at what a standby has really flushed.  A false
+ * answer means the write is on this disk only: say nothing to the client.
  */
-static void
+static bool
 zap_commit(void)
 {
-    SetConfigOption("synchronous_commit", "on", PGC_USERSET, PGC_S_SESSION);
-    zap_check_fence();
+    XLogRecPtr replicated;
+
+    zap_wrote = false;
+    XactLastCommitEnd = InvalidXLogRecPtr;
     CommitTransactionCommand();
+    if (!zap_wrote)
+        return true;
+    zap_reload();
+    if (SyncRepStandbyNames == NULL || SyncRepStandbyNames[0] == '\0')
+        return true;
+    LWLockAcquire(SyncRepLock, LW_SHARED);
+    replicated = WalSndCtl->lsn[SYNC_REP_WAIT_FLUSH];
+    LWLockRelease(SyncRepLock);
+    if (XactLastCommitEnd <= replicated)
+        return true;
+    ereport(WARNING,
+            (errmsg("zap: a commit is not on a standby; closing the connection without a reply")));
+    return false;
 }
 
 /*
@@ -405,6 +439,7 @@ zap_start(void)
     zap_reload();
     StartTransactionCommand();
     ResetAllOptions();
+    SetConfigOption("role", "none", PGC_SUSET, PGC_S_SESSION);
     CommitTransactionCommand();
     StartTransactionCommand();
 }
@@ -429,6 +464,7 @@ commit_tx(ZapConn *c, MemoryContext ctx)
 {
     uint32_t status = 200;
     char *body = "{\"ok\":true}";
+    volatile bool confirmed = true;
 
     if (c->failed)
     {
@@ -441,7 +477,7 @@ commit_tx(ZapConn *c, MemoryContext ctx)
     c->in_tx = false;
     PG_TRY();
     {
-        zap_commit();
+        confirmed = zap_commit();
     }
     PG_CATCH();
     {
@@ -450,6 +486,8 @@ commit_tx(ZapConn *c, MemoryContext ctx)
     }
     PG_END_TRY();
     MemoryContextSwitchTo(ctx);
+    if (!confirmed)
+        return -1;
     return reply(c->fd, ctx, status, body);
 }
 
@@ -478,7 +516,6 @@ tx_request(ZapConn *c, MemoryContext ctx, const char *path, const uint8_t *body,
     PG_TRY();
     {
         SetCurrentStatementStartTimestamp();
-        zap_check_fence();
         PushActiveSnapshot(GetTransactionSnapshot());
         result = run_request(path, body, body_len, &status);
         PopActiveSnapshot();
@@ -505,18 +542,18 @@ single_request(ZapConn *c, MemoryContext ctx, const char *path, const uint8_t *b
     uint32_t status = 200;
     char *result = NULL;
     char *out = NULL;
+    volatile bool confirmed = true;
 
     PG_TRY();
     {
         SetCurrentStatementStartTimestamp();
         zap_start();
-        zap_check_fence();
         PushActiveSnapshot(GetTransactionSnapshot());
         result = run_request(path, body, body_len, &status);
         PopActiveSnapshot();
         MemoryContextSwitchTo(ctx);
         out = pstrdup(result);
-        zap_commit();
+        confirmed = zap_commit();
     }
     PG_CATCH();
     {
@@ -525,6 +562,8 @@ single_request(ZapConn *c, MemoryContext ctx, const char *path, const uint8_t *b
     }
     PG_END_TRY();
     MemoryContextSwitchTo(ctx);
+    if (!confirmed)
+        return -1;
     return reply(c->fd, ctx, status, out);
 }
 
@@ -700,6 +739,7 @@ zap_worker_init(void)
 	/* a fence arrives as a configuration reload */
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
     BackgroundWorkerUnblockSignals();
+	RegisterXactCallback(zap_precommit, NULL);
     BackgroundWorkerInitializeConnection(zap_resolve_database(), NULL, 0);
 
     SetCurrentStatementStartTimestamp();

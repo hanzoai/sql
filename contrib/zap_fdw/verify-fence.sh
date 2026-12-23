@@ -102,6 +102,25 @@ out=$(zap /begin '/exec SET LOCAL synchronous_commit = off' '/exec INSERT INTO t
 case $out in 200*) check "a fenced server acknowledged a commit: $out" ;; esac
 [ "$(sql -c 'SELECT count(*) FROM t WHERE i > 0')" = 0 ] || check "a fenced write is visible"
 
+# a deferred trigger turns sync off at commit, and the fence lands while it runs
+sh lift.sh
+sql -c 'CREATE TABLE d (i int)' \
+  -c "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM set_config(''synchronous_commit'', ''off'', false); PERFORM pg_sleep(4); RETURN NULL; END'" \
+  -c 'CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON d DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow()'
+(sleep 1; sh fence.sh) &
+out=$(zap '/exec INSERT INTO d VALUES (1)')
+wait $!
+case $out in 200*) check "a deferred trigger got a write past the fence: $out" ;; esac
+
+# a commit waiting for a standby is cancelled: it is on this disk only
+sh lift.sh
+sql -c "ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 (nobody)'" -c 'SELECT pg_reload_conf()' >/dev/null
+sleep 1
+(sleep 2; sql -c "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE wait_event = 'SyncRep'" >/dev/null) &
+out=$(zap '/exec INSERT INTO t VALUES (4)')
+wait $!
+case $out in 200*) check "a cancelled wait was acknowledged: $out" ;; esac
+
 # one client's setting does not reach the next
 sh lift.sh
 zap '/exec SET synchronous_commit = off' >/dev/null
