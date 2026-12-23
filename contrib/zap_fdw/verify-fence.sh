@@ -102,6 +102,16 @@ out=$(zap /begin '/exec SET LOCAL synchronous_commit = off' '/exec INSERT INTO t
 case $out in 200*) check "a fenced server acknowledged a commit: $out" ;; esac
 [ "$(sql -c 'SELECT count(*) FROM t WHERE i > 0')" = 0 ] || check "a fenced write is visible"
 
+# read-only alone, as cmd/sqlha demotes, landing inside an open transaction
+cat >ro.sh <<EOF
+"$B/psql" -X -h "$w" -p 27540 -d postgres -Atq \
+  -c "ALTER SYSTEM SET default_transaction_read_only = 'on'" -c "SELECT pg_reload_conf()" >/dev/null
+sleep 1
+EOF
+sh lift.sh
+out=$(zap /begin '/exec INSERT INTO t VALUES (6)' '!ro.sh' /commit | tail -1)
+case $out in 200*) check "a demoted server acknowledged a commit: $out" ;; esac
+
 # a deferred trigger turns sync off at commit, and the fence lands while it runs
 sh lift.sh
 sql -c 'CREATE TABLE d (i int)' \
@@ -135,6 +145,15 @@ zap '/exec SET SESSION AUTHORIZATION other' >/dev/null
 zap '/query SELECT session_user AS s' | grep -q '"other"' &&
   check "a client's identity reached the next request"
 zap '/exec INSERT INTO t VALUES (3)' | grep -q '^200' || check "no write after the fence was lifted"
+
+# a commit waiting for a standby is terminated: no reply, and the worker goes
+sql -c "ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 (nobody)'" -c 'SELECT pg_reload_conf()' >/dev/null
+sleep 1
+(sleep 2; sql -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE wait_event = 'SyncRep'" >/dev/null) &
+out=$(zap '/exec INSERT INTO t VALUES (5)')
+wait $!
+case $out in "000 closed") ;; *) check "a terminated worker did not stop waiting: $out" ;; esac
+sh lift.sh
 
 [ $bad = 0 ] && echo "verify-fence: ok"
 exit $bad

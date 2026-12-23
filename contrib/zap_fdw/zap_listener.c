@@ -39,6 +39,7 @@
 #include "storage/latch.h"
 #include "storage/proc.h"
 #include "utils/guc.h"
+#include "tcop/tcopprot.h"
 #include "utils/memutils.h"
 #include "access/xact.h"
 #include "utils/snapmgr.h"
@@ -85,11 +86,9 @@ static int  zap_max_conns = 256;            /* per statement worker */
  * inherited by every worker it forks. */
 static int  zap_handoff[2] = {-1, -1};      /* [0] statement workers send, [1] transaction workers receive */
 
-static volatile sig_atomic_t got_sigterm = false;
 
 void _PG_init(void);
 PGDLLEXPORT void zap_worker_main(Datum main_arg);
-static void zap_sigterm_handler(SIGNAL_ARGS);
 
 /* SQL execution (zap_spi.c) and KV layer (zap_kv.c) */
 extern char *zap_sql_query(const char *body, int body_len, uint32_t *status);
@@ -150,8 +149,7 @@ read_fully(int fd, uint8_t *buf, uint32_t n)
                                    WL_LATCH_SET | WL_SOCKET_READABLE | WL_EXIT_ON_PM_DEATH,
                                    fd, -1L, PG_WAIT_EXTENSION);
         ResetLatch(MyLatch);
-        if (got_sigterm)
-            return -1;
+        CHECK_FOR_INTERRUPTS();
         if (rc & WL_SOCKET_READABLE)
         {
             ssize_t r = recv(fd, buf + got, n - got, 0);
@@ -396,7 +394,9 @@ zap_precommit(XactEvent event, void *arg)
     if (synchronous_commit < SYNCHRONOUS_COMMIT_REMOTE_FLUSH)
         SetConfigOption("synchronous_commit", "on", PGC_USERSET, PGC_S_SESSION);
     zap_reload();
-    if (SyncRepStandbyNames && strstr(SyncRepStandbyNames, "hanzo_fenced"))
+    /* The configured default, not this transaction's: cmd/sqlha fences by it. */
+    if (strcmp(GetConfigOptionResetString("default_transaction_read_only"), "on") == 0 ||
+        (SyncRepStandbyNames && strstr(SyncRepStandbyNames, "hanzo_fenced")))
         ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
                         errmsg("zap: this server is fenced")));
 }
@@ -739,7 +739,8 @@ zap_resolve_database(void)
 static void
 zap_worker_init(void)
 {
-    pqsignal(SIGTERM, zap_sigterm_handler);
+    /* die, so that a commit waiting for a standby stops waiting */
+    pqsignal(SIGTERM, die);
 	/* a fence arrives as a configuration reload */
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
     BackgroundWorkerUnblockSignals();
@@ -817,7 +818,7 @@ statement_loop(void)
     struct pollfd *pfds = palloc0(sizeof(struct pollfd) * (zap_max_conns + 1));
     int nconns = 0;
 
-    while (!got_sigterm)
+    for (;;)
     {
         int nfds = 0, i, rc;
 
@@ -904,7 +905,7 @@ transaction_loop(void)
 {
     MemoryContext msgctx = AllocSetContextCreate(TopMemoryContext, "zap message", ALLOCSET_DEFAULT_SIZES);
 
-    while (!got_sigterm)
+    for (;;)
     {
         ZapConn c;
         int level = 0;
@@ -915,8 +916,6 @@ transaction_loop(void)
                                WL_LATCH_SET | WL_SOCKET_READABLE | WL_EXIT_ON_PM_DEATH,
                                zap_handoff[1], -1L, PG_WAIT_EXTENSION);
         ResetLatch(MyLatch);
-        if (got_sigterm)
-            break;
         if (!(rc & WL_SOCKET_READABLE))
             continue;
         c.fd = handoff_recv(&level);
@@ -941,7 +940,7 @@ transaction_loop(void)
         MemoryContextReset(msgctx);
 
         /* Serve the connection until it closes, idles out, or we shut down. */
-        while (!got_sigterm && c.fd >= 0)
+        while (c.fd >= 0)
         {
             struct pollfd pfd;
             long waited = (long) ((GetCurrentTimestamp() - c.last) / 1000);
@@ -984,16 +983,6 @@ zap_worker_main(Datum main_arg)
         transaction_loop();
     else
         statement_loop();
-    elog(LOG, "zap: listener shutting down");
-}
-
-static void
-zap_sigterm_handler(SIGNAL_ARGS)
-{
-    int save_errno = errno;
-    got_sigterm = true;
-    SetLatch(MyLatch);
-    errno = save_errno;
 }
 
 /* Open the hand-off socket in the postmaster, so every worker it forks shares
