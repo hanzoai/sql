@@ -196,6 +196,7 @@ write_all(int fd, const uint8_t *buf, uint32_t n)
             sent += (uint32_t) w;
         else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
             return -1;
+        CHECK_FOR_INTERRUPTS(); /* a client that stops reading */
     }
     return 0;
 }
@@ -418,6 +419,13 @@ zap_commit(void)
     if (!zap_wrote)
         return true;
     zap_reload();
+    /* Demoted while this commit was flushing: another server may be writer. */
+    if (strcmp(GetConfigOptionResetString("default_transaction_read_only"), "on") == 0)
+    {
+        ereport(WARNING,
+                (errmsg("zap: demoted during a commit; closing the connection without a reply")));
+        return false;
+    }
     if (SyncRepStandbyNames == NULL || SyncRepStandbyNames[0] == '\0')
         return true;
     LWLockAcquire(SyncRepLock, LW_SHARED);

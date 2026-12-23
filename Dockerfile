@@ -299,8 +299,9 @@ COPY sqlha.sh /usr/local/bin/sqlha
 COPY bin/reconcile /usr/local/bin/reconcile
 
 # No image ships that tells a ZAP client a write succeeded when it did not.
-RUN --mount=type=bind,source=contrib/zap_fdw/verify-fence.sh,target=/tmp/verify-fence.sh \
-    su postgres -c "sh /tmp/verify-fence.sh /usr/lib/postgresql/$PG_MAJOR/bin"
+# Its own loopback: two builds on one host must not reach each other's server.
+RUN --network=none --mount=type=bind,source=contrib/zap_fdw/verify-fence.sh,target=/tmp/verify-fence.sh \
+    gosu postgres sh /tmp/verify-fence.sh /usr/lib/postgresql/$PG_MAJOR/bin
 
 # `sqld` symlink + /usr/lib/hanzo-sql compatibility link + build-time PQ & extension verification
 RUN ln -sf "/usr/lib/postgresql/${PG_MAJOR}/bin/postgres" /usr/local/bin/sqld \

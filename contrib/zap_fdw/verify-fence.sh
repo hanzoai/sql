@@ -41,14 +41,23 @@ cat >fence.sh <<EOF
   -c "ALTER SYSTEM SET default_transaction_read_only = 'on'" \
   -c "ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 (hanzo_fenced)'" \
   -c "SELECT pg_reload_conf()" >/dev/null
-sleep 1
+sh until.sh "SELECT current_setting('synchronous_standby_names') = 'FIRST 1 (hanzo_fenced)'"
 EOF
 cat >lift.sh <<EOF
 "$B/psql" -X -h "$w" -p 27540 -d postgres -Atq \
   -c "ALTER SYSTEM RESET default_transaction_read_only" \
   -c "ALTER SYSTEM RESET synchronous_standby_names" \
   -c "SELECT pg_reload_conf()" >/dev/null
-sleep 1
+sh until.sh "SELECT current_setting('default_transaction_read_only') = 'off' AND current_setting('synchronous_standby_names') = ''"
+EOF
+# A new session sees a setting only after the workers were signalled.
+cat >until.sh <<EOF
+for i in \$(seq 1 600); do
+  [ "\$("$B/psql" -X -h "$w" -p 27540 -d postgres -Atqc "\$1")" = t ] && exit 0
+  sleep 0.1
+done
+echo "verify-fence: timed out: \$1" >&2
+exit 1
 EOF
 
 # zap step... : each step is "path sql" or "!script", all on one connection.
@@ -76,7 +85,7 @@ zap() {
       print $s pack("N", $size), "ZAP\0", pack("vvVV", 1, 1 << 8, 16, $size), $head, $tail;
       $s->flush;
       local $SIG{ALRM} = sub { print "000 no reply\n"; exit };
-      alarm 10;
+      alarm 30;
       read($s, my $len, 4) == 4 or do { print "000 closed\n"; exit };
       read($s, my $f, unpack("N", $len));
       alarm 0;
@@ -86,6 +95,7 @@ zap() {
   ' $Z "$@"
 }
 bad=0
+waiting="SELECT count(*) > 0 FROM pg_stat_activity WHERE wait_event = 'SyncRep'"
 check() { echo "verify-fence: $*" >&2; bad=1; }
 
 zap '/exec INSERT INTO t VALUES (0)' | grep -q '^200' || { echo "verify-fence: ZAP does not answer" >&2; exit 1; }
@@ -106,7 +116,7 @@ case $out in 200*) check "a fenced server acknowledged a commit: $out" ;; esac
 cat >ro.sh <<EOF
 "$B/psql" -X -h "$w" -p 27540 -d postgres -Atq \
   -c "ALTER SYSTEM SET default_transaction_read_only = 'on'" -c "SELECT pg_reload_conf()" >/dev/null
-sleep 1
+sh until.sh "SELECT current_setting('default_transaction_read_only') = 'on'"
 EOF
 sh lift.sh
 out=$(zap /begin '/exec INSERT INTO t VALUES (6)' '!ro.sh' /commit | tail -1)
@@ -117,7 +127,7 @@ sh lift.sh
 sql -c 'CREATE TABLE d (i int)' \
   -c "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM set_config(''synchronous_commit'', ''off'', false); PERFORM pg_sleep(4); RETURN NULL; END'" \
   -c 'CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON d DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow()'
-(sleep 1; sh fence.sh) &
+(sh until.sh "SELECT count(*) > 0 FROM pg_stat_activity WHERE wait_event = 'PgSleep'"; sh fence.sh) &
 out=$(zap '/exec INSERT INTO d VALUES (1)')
 wait $!
 case $out in 200*) check "a deferred trigger got a write past the fence: $out" ;; esac
@@ -126,11 +136,11 @@ case $out in 200*) check "a deferred trigger got a write past the fence: $out" ;
 sh lift.sh
 sql -c 'CREATE UNLOGGED TABLE u (i int)'
 sql -c "ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 (nobody)'" -c 'SELECT pg_reload_conf()' >/dev/null
-sleep 1
+sh until.sh "SELECT current_setting('synchronous_standby_names') = 'FIRST 1 (nobody)'"
 # nothing to replicate, nothing to wait for
 out=$(zap '/exec INSERT INTO u VALUES (1)')
 case $out in 200*) ;; *) check "an unlogged write was not acknowledged: $out" ;; esac
-(sleep 2; sql -c "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE wait_event = 'SyncRep'" >/dev/null) &
+(sh until.sh "$waiting"; sql -c "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE wait_event = 'SyncRep'" >/dev/null) &
 out=$(zap '/exec INSERT INTO t VALUES (4)')
 wait $!
 case $out in "000 closed") ;; *) check "a cancelled wait was not closed without a reply: $out" ;; esac
@@ -148,8 +158,8 @@ zap '/exec INSERT INTO t VALUES (3)' | grep -q '^200' || check "no write after t
 
 # a commit waiting for a standby is terminated: no reply, and the worker goes
 sql -c "ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 (nobody)'" -c 'SELECT pg_reload_conf()' >/dev/null
-sleep 1
-(sleep 2; sql -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE wait_event = 'SyncRep'" >/dev/null) &
+sh until.sh "SELECT current_setting('synchronous_standby_names') = 'FIRST 1 (nobody)'"
+(sh until.sh "$waiting"; sql -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE wait_event = 'SyncRep'" >/dev/null) &
 out=$(zap '/exec INSERT INTO t VALUES (5)')
 wait $!
 case $out in "000 closed") ;; *) check "a terminated worker did not stop waiting: $out" ;; esac
