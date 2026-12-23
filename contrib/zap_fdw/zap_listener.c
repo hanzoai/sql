@@ -47,6 +47,8 @@
 #include "storage/pmsignal.h"
 #include "lib/stringinfo.h"
 #include "libpq/pqsignal.h"
+#include "postmaster/interrupt.h"
+#include "replication/syncrep.h"
 
 #include <signal.h>
 #include <fcntl.h>
@@ -359,6 +361,54 @@ parse_isolation(const uint8_t *body, uint32_t body_len)
     return -1;
 }
 
+/* Take in a configuration reload: hanzod fences this server with one. */
+static void
+zap_reload(void)
+{
+    if (ConfigReloadPending)
+    {
+        ConfigReloadPending = false;
+        ProcessConfigFile(PGC_SIGHUP);
+    }
+}
+
+/* A fenced server takes no more writes, whatever a session has SET. */
+static void
+zap_check_fence(void)
+{
+    zap_reload();
+    if (SyncRepStandbyNames && strstr(SyncRepStandbyNames, "hanzo_fenced"))
+        ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
+                        errmsg("zap: this server is fenced")));
+}
+
+/*
+ * Commit, or refuse if fenced.  A ZAP commit is always synchronous, whatever
+ * the client SET: a fence that lands after the check then leaves the commit
+ * waiting for a standby that will never confirm it, unacknowledged.
+ */
+static void
+zap_commit(void)
+{
+    SetConfigOption("synchronous_commit", "on", PGC_USERSET, PGC_S_SESSION);
+    zap_check_fence();
+    CommitTransactionCommand();
+}
+
+/*
+ * Start a transaction as a new session would.  One worker serves many clients,
+ * so what an earlier one SET must not reach the next.
+ */
+static void
+zap_start(void)
+{
+    zap_reload();
+    StartTransactionCommand();
+    ResetAllOptions();
+    CommitTransactionCommand();
+    StartTransactionCommand();
+}
+
 /* Begin a client transaction at level and acknowledge it. */
 static int
 begin_tx(ZapConn *c, MemoryContext ctx, int level)
@@ -366,7 +416,7 @@ begin_tx(ZapConn *c, MemoryContext ctx, int level)
     if (c->in_tx || c->failed)
         return reply(c->fd, ctx, 409, "{\"error\":\"a transaction is already open on this connection\"}");
     SetCurrentStatementStartTimestamp();
-    StartTransactionCommand();
+    zap_start();
     XactIsoLevel = level;
     c->in_tx = true;
     c->failed = false;
@@ -391,7 +441,7 @@ commit_tx(ZapConn *c, MemoryContext ctx)
     c->in_tx = false;
     PG_TRY();
     {
-        CommitTransactionCommand();
+        zap_commit();
     }
     PG_CATCH();
     {
@@ -428,6 +478,7 @@ tx_request(ZapConn *c, MemoryContext ctx, const char *path, const uint8_t *body,
     PG_TRY();
     {
         SetCurrentStatementStartTimestamp();
+        zap_check_fence();
         PushActiveSnapshot(GetTransactionSnapshot());
         result = run_request(path, body, body_len, &status);
         PopActiveSnapshot();
@@ -458,13 +509,14 @@ single_request(ZapConn *c, MemoryContext ctx, const char *path, const uint8_t *b
     PG_TRY();
     {
         SetCurrentStatementStartTimestamp();
-        StartTransactionCommand();
+        zap_start();
+        zap_check_fence();
         PushActiveSnapshot(GetTransactionSnapshot());
         result = run_request(path, body, body_len, &status);
         PopActiveSnapshot();
         MemoryContextSwitchTo(ctx);
         out = pstrdup(result);
-        CommitTransactionCommand();
+        zap_commit();
     }
     PG_CATCH();
     {
@@ -645,6 +697,8 @@ static void
 zap_worker_init(void)
 {
     pqsignal(SIGTERM, zap_sigterm_handler);
+	/* a fence arrives as a configuration reload */
+	pqsignal(SIGHUP, SignalHandlerForConfigReload);
     BackgroundWorkerUnblockSignals();
     BackgroundWorkerInitializeConnection(zap_resolve_database(), NULL, 0);
 
