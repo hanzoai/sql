@@ -4,7 +4,7 @@ go 1.27.1
 
 require (
 	github.com/lib/pq v1.12.3
-	hanzo.ai/ha v1.1.4
+	hanzo.ai/ha v1.3.1-0.20261226020200-9b569f979ce9
 	zap-proto.io/go v1.9.10
 )
 
@@ -76,5 +76,5 @@ require (
 	lux.network/pulsar v1.9.8 // indirect
 	lux.network/sampler v1.2.1 // indirect
 	lux.network/threshold v1.12.19 // indirect
-	lux.network/zap v1.2.13 // indirect
+	lux.network/zap v1.2.14 // indirect
 )
