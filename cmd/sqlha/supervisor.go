@@ -24,7 +24,6 @@ import (
 
 	"hanzo.ai/ha"
 	"hanzo.ai/ha/adapters"
-	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/lease"
 	"hanzo.ai/ha/quasarha"
 	"zap-proto.io/go/transport"
@@ -36,7 +35,7 @@ const (
 	defaultSQLSocketDir   = "/var/run/postgresql"
 	defaultSQLPort        = 5432
 	defaultSQLDB          = "postgres"
-	defaultHAEndpoints    = "127.0.0.1:2379"
+	defaultHAEndpoints    = "127.0.0.1:9182"
 	defaultHAService      = "pg"
 	defaultHALeaseTTL     = 30 * time.Second
 	defaultHARenewEvery   = 5 * time.Second
@@ -102,10 +101,11 @@ type Config struct {
 	Durability    adapters.DurabilityMode
 	HealthAddr    string
 
-	// Kine Quasar coordination Pure-PQ mTLS 1.3 configuration (SQL_HA_*).
+	// Native Pure-PQ binary ZAP (:9182) Quasar coordination mTLS 1.3 configuration (SQL_HA_*).
 	HATLSCert   string
 	HATLSKey    string
 	HATLSCA     string
+	HATLSServer string
 	HARequirePQ bool
 	HAPurePQ    bool
 
@@ -159,6 +159,7 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		HATLSCert:            get("SQL_HA_TLS_CERT"),
 		HATLSKey:             get("SQL_HA_TLS_KEY"),
 		HATLSCA:              get("SQL_HA_TLS_CA"),
+		HATLSServer:          get("SQL_HA_TLS_SERVER_NAME"),
 		HARequirePQ:          true,
 		HAPurePQ:             true,
 		ZAPPQListen:          get("SQL_ZAP_PQ_LISTEN"),
@@ -316,7 +317,7 @@ func (c Config) Validate() error {
 	}
 	if c.HATLSCert == "" || c.HATLSKey == "" || c.HATLSCA == "" {
 		return fmt.Errorf("%w: %w: Pure-PQ mTLS 1.3 requires SQL_HA_TLS_CA, SQL_HA_TLS_CERT, and SQL_HA_TLS_KEY",
-			ErrInvalidConfig, kine.ErrPQConfigRequired)
+			ErrInvalidConfig, ErrPQConfigRequired)
 	}
 	if (c.ZAPTLSCert != "") != (c.ZAPTLSKey != "") {
 		return fmt.Errorf("%w: SQL_ZAP_TLS_CERT and SQL_ZAP_TLS_KEY must both be set", ErrInvalidConfig)
@@ -335,49 +336,53 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// BuildKineConfig builds a kine.Config from Config, unconditionally enforcing
-// strict Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA-65 leaf / ML-DSA-65/87 CA).
+// BuildHanzodZAPConfig builds a HanzodZAPStoreConfig from Config,
+// unconditionally enforcing strict Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA-65
+// leaf / ML-DSA-65/87 CA) for native binary ZAP (:9182) lease coordination.
 // Fails closed if cert, key, or CA are missing or non-ML-DSA-65.
-func BuildKineConfig(cfg Config) (kine.Config, error) {
+func BuildHanzodZAPConfig(cfg Config) (HanzodZAPStoreConfig, error) {
 	if (cfg.HATLSCert != "") != (cfg.HATLSKey != "") {
-		return kine.Config{}, fmt.Errorf("%w: SQL_HA_TLS_CERT and SQL_HA_TLS_KEY must both be set", ErrInvalidConfig)
+		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: SQL_HA_TLS_CERT and SQL_HA_TLS_KEY must both be set", ErrInvalidConfig)
 	}
 	if cfg.HATLSCert == "" || cfg.HATLSKey == "" || cfg.HATLSCA == "" {
-		return kine.Config{}, fmt.Errorf("%w: %w: Pure-PQ mTLS 1.3 requires SQL_HA_TLS_CA, SQL_HA_TLS_CERT, and SQL_HA_TLS_KEY",
-			ErrInvalidConfig, kine.ErrPQConfigRequired)
+		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: %w: Pure-PQ mTLS 1.3 requires SQL_HA_TLS_CA, SQL_HA_TLS_CERT, and SQL_HA_TLS_KEY",
+			ErrInvalidConfig, ErrPQConfigRequired)
 	}
 	cert, err := tls.LoadX509KeyPair(cfg.HATLSCert, cfg.HATLSKey)
 	if err != nil {
-		return kine.Config{}, fmt.Errorf("%w: load SQL_HA_TLS_CERT/KEY: %v", ErrInvalidConfig, err)
+		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: load SQL_HA_TLS_CERT/KEY: %v", ErrInvalidConfig, err)
 	}
 	certMLDSA, err := certChainIsMLDSA(&cert)
 	if err != nil {
-		return kine.Config{}, fmt.Errorf("%w: inspect SQL_HA_TLS_CERT: %v", ErrInvalidConfig, err)
+		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: inspect SQL_HA_TLS_CERT: %v", ErrInvalidConfig, err)
 	}
 	if !certMLDSA {
-		return kine.Config{}, fmt.Errorf("%w: %w: %w: SQL_HA_TLS_CERT must use FIPS 204 ML-DSA-65 leaf / ML-DSA-65/87 issuer",
-			ErrInvalidConfig, transport.ErrPurePQRequired, kine.ErrNonPQCertificate)
+		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: %w: %w: SQL_HA_TLS_CERT must use FIPS 204 ML-DSA-65 leaf / ML-DSA-65/87 issuer",
+			ErrInvalidConfig, transport.ErrPurePQRequired, ErrNonPQCertificate)
 	}
 	pool, caMLDSA, err := loadCertPoolWithPQCheck(cfg.HATLSCA)
 	if err != nil {
-		return kine.Config{}, fmt.Errorf("%w: %w: %w: load SQL_HA_TLS_CA: %v",
-			ErrInvalidConfig, transport.ErrPurePQRequired, kine.ErrNonPQCertificate, err)
+		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: %w: %w: load SQL_HA_TLS_CA: %v",
+			ErrInvalidConfig, transport.ErrPurePQRequired, ErrNonPQCertificate, err)
 	}
 	if !caMLDSA {
-		return kine.Config{}, fmt.Errorf("%w: %w: %w: SQL_HA_TLS_CA must use FIPS 204 ML-DSA-65/87 CA certificates",
-			ErrInvalidConfig, transport.ErrPurePQRequired, kine.ErrNonPQCertificate)
+		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: %w: %w: SQL_HA_TLS_CA must use FIPS 204 ML-DSA-65/87 CA certificates",
+			ErrInvalidConfig, transport.ErrPurePQRequired, ErrNonPQCertificate)
 	}
 	baseTLS := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		RootCAs:      pool,
+		ServerName:   cfg.HATLSServer,
 	}
 	if err := enforceFleetIdentity(baseTLS, false); err != nil {
-		return kine.Config{}, fmt.Errorf("%w: %w: %w: Kine: %v",
-			ErrInvalidConfig, transport.ErrPurePQRequired, kine.ErrNonPQCertificate, err)
+		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: %w: %w: HanzodZAP: %v",
+			ErrInvalidConfig, transport.ErrPurePQRequired, ErrNonPQCertificate, err)
 	}
-	return kine.Config{
+	return HanzodZAPStoreConfig{
 		Endpoints: cfg.HAEndpoints,
-		TLSConfig: kine.PurePQTLSConfig(baseTLS),
+		Service:   cfg.ServiceName,
+		NodeID:    cfg.NodeID,
+		TLSConfig: transport.PurePQTLSConfig(baseTLS),
 		RequirePQ: true,
 		PurePQ:    true,
 	}, nil

@@ -18,7 +18,6 @@ import (
 
 	"hanzo.ai/ha"
 	"hanzo.ai/ha/adapters"
-	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/lease"
 	"hanzo.ai/ha/quasarha"
 )
@@ -251,7 +250,7 @@ func baseTestConfig(nodeID, addr string) Config {
 		Password:            "superpw",
 		ReplicationUser:     "replicator",
 		ReplicationPassword: "replpw",
-		HAEndpoints:         []string{"127.0.0.1:2379"},
+		HAEndpoints:         []string{"127.0.0.1:9182"},
 		LeaseKey:            "/hanzo/ha/pg/writer",
 		ServiceName:         "pg",
 		LeaseTTL:            30 * time.Second,
@@ -300,7 +299,7 @@ func TestConfigParsingAndDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(cfg.HAEndpoints) != 1 || cfg.HAEndpoints[0] != "127.0.0.1:2379" {
+	if len(cfg.HAEndpoints) != 1 || cfg.HAEndpoints[0] != "127.0.0.1:9182" {
 		t.Fatalf("unexpected default HA endpoints: %v", cfg.HAEndpoints)
 	}
 	if cfg.LeaseKey != "/hanzo/ha/pg/writer" {
@@ -317,7 +316,7 @@ func TestConfigParsingAndDefaults(t *testing.T) {
 	}
 
 	// Custom overrides.
-	env["HANZO_HA_ENDPOINTS"] = "10.0.0.1:2379, 10.0.0.2:2379"
+	env["HANZO_HA_ENDPOINTS"] = "10.0.0.1:9182, 10.0.0.2:9182"
 	env["HANZO_HA_LEASE_KEY"] = "/hanzo/ha/pg/custom"
 	env["HANZO_HA_LEASE_TTL"] = "45s"
 	env["HANZO_HA_RENEW_INTERVAL"] = "10s"
@@ -327,7 +326,7 @@ func TestConfigParsingAndDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected override error: %v", err)
 	}
-	if len(cfg.HAEndpoints) != 2 || cfg.HAEndpoints[1] != "10.0.0.2:2379" {
+	if len(cfg.HAEndpoints) != 2 || cfg.HAEndpoints[1] != "10.0.0.2:9182" {
 		t.Fatalf("unexpected endpoints: %v", cfg.HAEndpoints)
 	}
 	if !cfg.Takeover || cfg.Durability != adapters.StandardAsync || cfg.LeaseTTL != 45*time.Second {
@@ -783,7 +782,7 @@ func TestFinancialSyncStrictFailsClosedWithoutSyncStandby(t *testing.T) {
 	}
 }
 
-func TestCanonicalSQLDataPlaneAndPQKineFailClosed(t *testing.T) {
+func TestCanonicalSQLDataPlaneAndPQHanzodZAPFailClosed(t *testing.T) {
 	spec, ok := adapters.DataPlaneByName("sql")
 	if !ok {
 		t.Fatalf("expected canonical sql data plane in hanzo.ai/ha/adapters")
@@ -796,34 +795,32 @@ func TestCanonicalSQLDataPlaneAndPQKineFailClosed(t *testing.T) {
 		"SQL_USER":             "hanzo",
 		"SQL_REPLICATION_USER": "replicator",
 	}
-	if _, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil); !errors.Is(err, ErrInvalidConfig) || !errors.Is(err, kine.ErrPQConfigRequired) {
-		t.Fatalf("expected ErrInvalidConfig+kine.ErrPQConfigRequired without HA TLS certs, got %v", err)
+	if _, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil); !errors.Is(err, ErrInvalidConfig) || !errors.Is(err, ErrPQConfigRequired) {
+		t.Fatalf("expected ErrInvalidConfig+ErrPQConfigRequired without HA TLS certs, got %v", err)
 	}
 
 	directCfg := baseTestConfig("sql-0", "10.0.0.10:5432")
 	directCfg.HATLSCert, directCfg.HATLSKey, directCfg.HATLSCA = "", "", ""
-	if _, err := BuildKineConfig(directCfg); !errors.Is(err, kine.ErrPQConfigRequired) {
-		t.Fatalf("expected BuildKineConfig to fail closed with ErrPQConfigRequired, got %v", err)
+	if _, err := BuildHanzodZAPConfig(directCfg); !errors.Is(err, ErrPQConfigRequired) {
+		t.Fatalf("expected BuildHanzodZAPConfig to fail closed with ErrPQConfigRequired, got %v", err)
 	}
 
-	// Verify kine.NewStore itself also fails closed on RequirePQ without TLSConfig.
-	store := kine.NewStore(kine.Config{
-		Endpoints: []string{"127.0.0.1:2379"},
+	// Verify NewHanzodZAPStore itself also fails closed on RequirePQ without TLSConfig.
+	if _, err := NewHanzodZAPStore(HanzodZAPStoreConfig{
+		Endpoints: []string{"127.0.0.1:9182"},
 		RequirePQ: true,
-	})
-	defer store.Close()
-	if _, err := store.Get(context.Background(), spec.LeaseKey); !errors.Is(err, kine.ErrPQConfigRequired) {
-		t.Fatalf("expected kine.Store.Get to fail closed with ErrPQConfigRequired, got %v", err)
+	}); !errors.Is(err, ErrPQConfigRequired) {
+		t.Fatalf("expected NewHanzodZAPStore to fail closed with ErrPQConfigRequired, got %v", err)
 	}
 
-	// With valid ML-DSA-65 CA + client cert/key, BuildKineConfig unconditionally pins TLS 1.3 + MLKEM1024 only.
+	// With valid ML-DSA-65 CA + client cert/key, BuildHanzodZAPConfig unconditionally pins TLS 1.3 + MLKEM1024 only.
 	pki := generateMLDSA65PKI(t)
 	env["SQL_HA_TLS_CA"] = pki.caCertPath
 	env["SQL_HA_TLS_CERT"] = pki.clientCertPath
 	env["SQL_HA_TLS_KEY"] = pki.clientKeyPath
 	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil)
 	if err != nil {
-		t.Fatalf("LoadConfigFromEnv with Pure-PQ kine TLS: %v", err)
+		t.Fatalf("LoadConfigFromEnv with Pure-PQ HanzodZAP TLS: %v", err)
 	}
 	if cfg.LeaseKey != spec.LeaseKey || cfg.LeaseKey != "/hanzo/ha/pg/writer" {
 		t.Fatalf("expected canonical sql lease key %q, got %q", spec.LeaseKey, cfg.LeaseKey)
@@ -834,30 +831,33 @@ func TestCanonicalSQLDataPlaneAndPQKineFailClosed(t *testing.T) {
 	if !cfg.HARequirePQ || !cfg.HAPurePQ {
 		t.Fatalf("expected HARequirePQ=true and HAPurePQ=true unconditionally")
 	}
-	kineCfg, err := BuildKineConfig(cfg)
+	haCfg, err := BuildHanzodZAPConfig(cfg)
 	if err != nil {
-		t.Fatalf("BuildKineConfig with valid Pure-PQ TLS: %v", err)
+		t.Fatalf("BuildHanzodZAPConfig with valid Pure-PQ TLS: %v", err)
 	}
-	if !kineCfg.RequirePQ || !kineCfg.PurePQ || kineCfg.TLSConfig == nil {
+	if !haCfg.RequirePQ || !haCfg.PurePQ || haCfg.TLSConfig == nil {
 		t.Fatalf("expected RequirePQ=true, PurePQ=true, and non-nil TLSConfig")
 	}
-	if kineCfg.TLSConfig.MinVersion != tls.VersionTLS13 {
-		t.Fatalf("expected TLS 1.3 MinVersion, got 0x%04x", kineCfg.TLSConfig.MinVersion)
+	if haCfg.TLSConfig.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("expected TLS 1.3 MinVersion, got 0x%04x", haCfg.TLSConfig.MinVersion)
 	}
-	if len(kineCfg.TLSConfig.CurvePreferences) != 1 ||
-		kineCfg.TLSConfig.CurvePreferences[0] != tls.MLKEM1024 {
-		t.Fatalf("expected CurvePreferences=[MLKEM1024], got %v", kineCfg.TLSConfig.CurvePreferences)
+	if len(haCfg.TLSConfig.CurvePreferences) != 1 ||
+		haCfg.TLSConfig.CurvePreferences[0] != tls.MLKEM1024 {
+		t.Fatalf("expected CurvePreferences=[MLKEM1024], got %v", haCfg.TLSConfig.CurvePreferences)
 	}
-	if len(kineCfg.TLSConfig.Certificates) != 1 || kineCfg.TLSConfig.RootCAs == nil {
-		t.Fatalf("expected client certificate and RootCAs loaded on kine TLSConfig")
+	if len(haCfg.TLSConfig.Certificates) != 1 || haCfg.TLSConfig.RootCAs == nil {
+		t.Fatalf("expected client certificate and RootCAs loaded on HanzodZAP TLSConfig")
 	}
 
-	pqStore := kine.NewStore(kineCfg)
+	pqStore, err := NewHanzodZAPStore(haCfg)
+	if err != nil {
+		t.Fatalf("NewHanzodZAPStore: %v", err)
+	}
 	defer pqStore.Close()
 	gotTLS := pqStore.TLSConfig()
 	if gotTLS == nil || gotTLS.MinVersion != tls.VersionTLS13 ||
 		len(gotTLS.CurvePreferences) != 1 ||
 		gotTLS.CurvePreferences[0] != tls.MLKEM1024 {
-		t.Fatalf("unexpected kine.Store Pure-PQ TLSConfig: %+v", gotTLS)
+		t.Fatalf("unexpected HanzodZAPStore Pure-PQ TLSConfig: %+v", gotTLS)
 	}
 }

@@ -41,7 +41,7 @@ func fleetCert(c *x509.Certificate, ca bool) bool {
 		(key.Parameters() == mldsa.MLDSA65() || (ca && key.Parameters() == mldsa.MLDSA87()))
 }
 
-// Called on freshly loaded TLS material before the Kine and ZAP wrappers.
+// Called on freshly loaded TLS material before the Hanzod ZAP and ZAP proxy wrappers.
 // The wrappers preserve VerifyConnection and enforce the pure KEM group.
 func enforceFleetIdentity(c *tls.Config, server bool) error {
 	if c == nil || c.InsecureSkipVerify || len(c.Certificates) != 1 || len(c.Certificates[0].Certificate) == 0 ||

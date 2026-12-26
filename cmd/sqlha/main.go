@@ -26,7 +26,6 @@ import (
 	_ "github.com/lib/pq"
 
 	"hanzo.ai/ha/adapters"
-	"hanzo.ai/ha/kine"
 )
 
 type staticPrimaryAuthorizer struct{}
@@ -79,21 +78,29 @@ func main() {
 		return
 	}
 
-	kineCfg, err := BuildKineConfig(cfg)
+	haCfg, err := BuildHanzodZAPConfig(cfg)
 	if err != nil {
-		logger.Error("kine PQ-TLS configuration error", "err", err)
+		logger.Error("native ZAP HA PQ-TLS configuration error", "err", err)
 		os.Exit(1)
 	}
 
-	logger.Info("starting hanzo-sql-ha supervisor (native Quasar consensus)",
+	store, err := NewHanzodZAPStore(haCfg)
+	if err != nil {
+		logger.Error("failed to initialize native Pure-PQ ZAP HA lease store", "err", err)
+		os.Exit(1)
+	}
+	defer store.Close()
+
+	logger.Info("starting hanzo-sql-ha supervisor (native Quasar consensus over Pure-PQ ZAP)",
 		"node", cfg.NodeID,
 		"domain", cfg.Domain,
 		"advertise", cfg.AdvertiseAddr,
 		"data_dir", cfg.DataDir,
-		"ha_endpoints", cfg.HAEndpoints,
-		"ha_require_pq", kineCfg.RequirePQ,
-		"ha_pure_pq", kineCfg.PurePQ,
-		"ha_tls", kineCfg.TLSConfig != nil,
+		"ha_transport", "zap+purepq",
+		"ha_endpoints", store.Endpoints(),
+		"ha_require_pq", haCfg.RequirePQ,
+		"ha_pure_pq", haCfg.PurePQ,
+		"ha_tls", haCfg.TLSConfig != nil,
 		"lease_key", cfg.LeaseKey,
 		"lease_ttl", cfg.LeaseTTL.String(),
 		"renew_interval", cfg.RenewInterval.String(),
@@ -102,9 +109,6 @@ func main() {
 		"zap_pq_listen", cfg.ZAPPQListen,
 		"zap_pure_pq", cfg.ZAPPurePQ,
 	)
-
-	store := kine.NewStore(kineCfg)
-	defer store.Close()
 
 	sqlExec := newSQLDBExecutor(cfg)
 	defer sqlExec.Close()

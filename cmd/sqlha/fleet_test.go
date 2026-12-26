@@ -12,7 +12,7 @@ import (
 
 func fleetEnv(p testMLDSA65PKI) map[string]string {
 	return map[string]string{
-		"HANZO_HA_ENDPOINTS": "https://localhost:2379",
+		"HANZO_HA_ENDPOINTS": "zap+pq://localhost:9182",
 		"SQL_NODE_ID":        "sql-test", "SQL_ADVERTISE_ADDR": "127.0.0.1:5432",
 		"SQL_USER": "test", "SQL_REPLICATION_USER": "replicator",
 		"SQL_ZAP_PQ_LISTEN": "127.0.0.1:9651", "SQL_ZAP_TLS_CA": p.caCertPath,
@@ -58,8 +58,8 @@ func TestZeroConfigDefaultPQTLSDir(t *testing.T) {
 		cfg.ZAPTLSKey != filepath.Join(dir, "tls.key") {
 		t.Fatalf("unexpected auto-loaded TLS paths: %+v", cfg)
 	}
-	if _, err := BuildKineConfig(cfg); err != nil {
-		t.Fatalf("BuildKineConfig(auto-loaded): %v", err)
+	if _, err := BuildHanzodZAPConfig(cfg); err != nil {
+		t.Fatalf("BuildHanzodZAPConfig(auto-loaded): %v", err)
 	}
 	if _, err := BuildZAPServerTLSConfig(cfg); err != nil {
 		t.Fatalf("BuildZAPServerTLSConfig(auto-loaded): %v", err)

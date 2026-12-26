@@ -13,8 +13,8 @@ directly from this repository's PostgreSQL 19 C source fork on `debian:bookworm-
 (zero upstream `FROM postgres:*` image and zero `postgresql-*` apt packages), with source-built
 PostGIS, pgvector, pg_cron, pg_documentdb, `contrib/zap_fdw`, and `contrib/hanzo_iam`, a
 self-contained `entrypoint.sh` (`SQL_*` env vars only), and `sqlha` -> `hanzo-sql-ha`
-(`cmd/sqlha/`), backed directly by `hanzoai/ha` Quasar consensus (`hanzod` on `127.0.0.1:2379`,
-zero Patroni/Raft).
+(`cmd/sqlha/`), backed directly by `hanzoai/ha` Quasar consensus (`hanzod` Pure-PQ binary ZAP on `127.0.0.1:9182`,
+zero Patroni/Raft/gRPC/etcd).
 
 - `hanzo-sql-ha` accepts ONLY canonical `SQL_*` and `HANZO_HA_*` env vars and rejects
   any `PATRONI_*` env var fail-closed.

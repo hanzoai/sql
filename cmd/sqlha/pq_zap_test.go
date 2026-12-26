@@ -27,7 +27,6 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/lease"
 	"zap-proto.io/go/transport"
 )
@@ -645,7 +644,7 @@ func generateMLDSA65PKI(t *testing.T) testMLDSA65PKI {
 	}
 }
 
-func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndKine(t *testing.T) {
+func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndHanzodZAP(t *testing.T) {
 	ctx := context.Background()
 	pki := generateMLDSA65PKI(t)
 	ecdsaPKI := generateTestPKI(t)
@@ -846,31 +845,34 @@ func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndKine(t *testing.T) {
 		t.Fatalf("BuildZAPServerTLSConfig(ECDSA) = %v, want ErrPurePQRequired", err)
 	}
 
-	// 6. Kine Pure-PQ: unconditional on ML-DSA-65 certs; missing TLS or ECDSA certs fail closed without any env flag.
-	kineCfg, err := BuildKineConfig(cfg)
+	// 6. Native Hanzod ZAP Pure-PQ: unconditional on ML-DSA-65 certs; missing TLS or ECDSA certs fail closed without any env flag.
+	haCfg, err := BuildHanzodZAPConfig(cfg)
 	if err != nil {
-		t.Fatalf("BuildKineConfig(ML-DSA): %v", err)
+		t.Fatalf("BuildHanzodZAPConfig(ML-DSA): %v", err)
 	}
-	if !kineCfg.PurePQ || !kineCfg.RequirePQ {
-		t.Fatalf("expected kineCfg PurePQ=true RequirePQ=true, got %+v", kineCfg)
+	if !haCfg.PurePQ || !haCfg.RequirePQ {
+		t.Fatalf("expected haCfg PurePQ=true RequirePQ=true, got %+v", haCfg)
 	}
-	kineStore := kine.NewStore(kineCfg)
-	defer kineStore.Close()
-	gotTLS := kineStore.TLSConfig()
+	haStore, err := NewHanzodZAPStore(haCfg)
+	if err != nil {
+		t.Fatalf("NewHanzodZAPStore(ML-DSA): %v", err)
+	}
+	defer haStore.Close()
+	gotTLS := haStore.TLSConfig()
 	if gotTLS == nil || gotTLS.MinVersion != tls.VersionTLS13 ||
 		len(gotTLS.CurvePreferences) != 1 || gotTLS.CurvePreferences[0] != tls.MLKEM1024 {
-		t.Fatalf("expected Pure-PQ kine.Store TLSConfig [MLKEM1024], got %+v", gotTLS)
+		t.Fatalf("expected Pure-PQ HanzodZAPStore TLSConfig [MLKEM1024], got %+v", gotTLS)
 	}
 
-	// Missing HA TLS MUST fail closed unconditionally with kine.ErrPQConfigRequired.
+	// Missing HA TLS MUST fail closed unconditionally with ErrPQConfigRequired.
 	noTLSEnv := map[string]string{
 		"SQL_NODE_ID":          "sql-notls",
 		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
 		"SQL_USER":             "hanzo",
 		"SQL_REPLICATION_USER": "replicator",
 	}
-	if _, err := LoadConfigFromEnv(func(k string) string { return noTLSEnv[k] }, nil); !errors.Is(err, kine.ErrPQConfigRequired) {
-		t.Fatalf("LoadConfigFromEnv(no HA TLS) = %v, want kine.ErrPQConfigRequired", err)
+	if _, err := LoadConfigFromEnv(func(k string) string { return noTLSEnv[k] }, nil); !errors.Is(err, ErrPQConfigRequired) {
+		t.Fatalf("LoadConfigFromEnv(no HA TLS) = %v, want ErrPQConfigRequired", err)
 	}
 
 	// ECDSA P-256 HA certs MUST fail closed unconditionally.
@@ -887,8 +889,8 @@ func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndKine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfigFromEnv(ECDSA HA): %v", err)
 	}
-	if _, err := BuildKineConfig(ecdsaHACfg); !errors.Is(err, transport.ErrPurePQRequired) || !errors.Is(err, kine.ErrNonPQCertificate) {
-		t.Fatalf("BuildKineConfig(ECDSA) = %v, want ErrPurePQRequired+ErrNonPQCertificate", err)
+	if _, err := BuildHanzodZAPConfig(ecdsaHACfg); !errors.Is(err, transport.ErrPurePQRequired) || !errors.Is(err, ErrNonPQCertificate) {
+		t.Fatalf("BuildHanzodZAPConfig(ECDSA) = %v, want ErrPurePQRequired+ErrNonPQCertificate", err)
 	}
 }
 
@@ -903,9 +905,9 @@ func TestFleetEnvBuilders(t *testing.T) {
 	if err != nil || z.ClientAuth != tls.RequireAndVerifyClientCert || z.ClientCAs == nil || !z.SessionTicketsDisabled {
 		t.Fatalf("fleet listener: %v", err)
 	}
-	h, err := BuildKineConfig(cfg)
+	h, err := BuildHanzodZAPConfig(cfg)
 	if err != nil || !h.PurePQ || !h.RequirePQ || h.TLSConfig.RootCAs == nil || len(h.TLSConfig.Certificates) != 1 {
-		t.Fatalf("fleet kine: %v", err)
+		t.Fatalf("fleet hanzod zap: %v", err)
 	}
 	if cfg.ZAPBackendAddr != "127.0.0.1:9652" {
 		t.Fatalf("unexpected default backend %q", cfg.ZAPBackendAddr)
