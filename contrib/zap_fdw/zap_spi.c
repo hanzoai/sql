@@ -19,9 +19,21 @@
 #include "catalog/pg_type_d.h"   /* type OIDs */
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
+#include "utils/guc.h"
+#include "utils/lsyscache.h"
+#include "zap_protocol.h"
 
 char *zap_sql_query(const char *body, int body_len, uint32_t *status);
 char *zap_sql_exec(const char *body, int body_len, uint32_t *status);
+void zap_bin_sql_query(const char *sql, uint32_t sql_len,
+                       const uint8_t *args_buf, uint32_t args_len, uint32_t nargs,
+                       const char *search_path, bool read_only,
+                       uint32_t *status, uint32_t *ncols_out, uint64_t *nrows_out,
+                       StringInfo cols_out, StringInfo rows_out, StringInfo err_out);
+void zap_bin_sql_exec(const char *sql, uint32_t sql_len,
+                      const uint8_t *args_buf, uint32_t args_len, uint32_t nargs,
+                      const char *search_path, bool read_only,
+                      uint32_t *status, uint64_t *affected_out, StringInfo err_out);
 void zap_ensure_tables(void);
 void zap_append_json_string(StringInfo buf, const char *s);
 
@@ -526,6 +538,268 @@ zap_sql_exec(const char *body, int body_len, uint32_t *status)
     SPI_finish();
     *status = 200;
     return buf.data;
+}
+
+/* ---- Native Binary SQL ZAP execution (zero HTTP, zero JSON) ---- */
+
+static void
+append_u16_le(StringInfo buf, uint16_t v)
+{
+    uint8_t b[2];
+    zap_wr_u16(b, v);
+    appendBinaryStringInfo(buf, (const char *) b, 2);
+}
+
+static void
+append_u32_le(StringInfo buf, uint32_t v)
+{
+    uint8_t b[4];
+    zap_wr_u32(b, v);
+    appendBinaryStringInfo(buf, (const char *) b, 4);
+}
+
+/*
+ * Decode packed binary SQL parameters:
+ *   nargs entries, each: [u8 is_null][u32 oid LE (0=TEXTOID)][u32 len LE][bytes[len] if !is_null]
+ * Returns true on success, false on malformed/truncated input.
+ */
+static bool
+decode_bin_args(const uint8_t *args_buf, uint32_t args_len, uint32_t nargs,
+                Oid **types_out, Datum **vals_out, char **nulls_out, bool *all_text_out)
+{
+    Oid *types = NULL;
+    Datum *vals = NULL;
+    char *nulls = NULL;
+    bool all_text = true;
+    uint32_t pos = 0, i;
+
+    *types_out = NULL;
+    *vals_out = NULL;
+    *nulls_out = NULL;
+    *all_text_out = true;
+
+    if (nargs == 0)
+        return true;
+    if (nargs > 65535 || !args_buf)
+        return false;
+
+    types = palloc(sizeof(Oid) * nargs);
+    vals = palloc(sizeof(Datum) * nargs);
+    nulls = palloc(nargs);
+
+    for (i = 0; i < nargs; i++)
+    {
+        uint8_t is_null;
+        Oid oid;
+        uint32_t vlen;
+
+        if (pos + 9 > args_len)
+            return false;
+        is_null = args_buf[pos];
+        oid = (Oid) zap_rd_u32(args_buf + pos + 1);
+        vlen = zap_rd_u32(args_buf + pos + 5);
+        pos += 9;
+
+        if (oid == InvalidOid)
+            oid = TEXTOID;
+        if (oid != TEXTOID)
+            all_text = false;
+        types[i] = oid;
+
+        if (is_null)
+        {
+            vals[i] = (Datum) 0;
+            nulls[i] = 'n';
+        }
+        else
+        {
+            char *tmp;
+            if (vlen > args_len - pos)
+                return false;
+            tmp = palloc(vlen + 1);
+            if (vlen > 0)
+                memcpy(tmp, args_buf + pos, vlen);
+            tmp[vlen] = '\0';
+            pos += vlen;
+
+            if (oid == TEXTOID)
+                vals[i] = CStringGetTextDatum(tmp);
+            else
+            {
+                Oid typinput, typioparam;
+                getTypeInputInfo(oid, &typinput, &typioparam);
+                vals[i] = OidInputFunctionCall(typinput, tmp, typioparam, -1);
+            }
+            nulls[i] = ' ';
+        }
+    }
+
+    *types_out = types;
+    *vals_out = vals;
+    *nulls_out = nulls;
+    *all_text_out = all_text;
+    return true;
+}
+
+static int
+run_bin_sql(const char *sql, uint32_t nargs, Oid *types, Datum *vals, char *nulls,
+            bool all_text, bool read_only)
+{
+    if (all_text)
+    {
+        SPIPlanPtr plan = kept_plan(sql, (int) nargs, types);
+        if (plan != NULL)
+            return SPI_execute_plan(plan, vals, nulls, read_only, 0);
+    }
+    return SPI_execute_with_args(sql, (int) nargs, types, vals, nulls, read_only, 0);
+}
+
+void
+zap_bin_sql_query(const char *sql, uint32_t sql_len,
+                  const uint8_t *args_buf, uint32_t args_len, uint32_t nargs,
+                  const char *search_path, bool read_only,
+                  uint32_t *status, uint32_t *ncols_out, uint64_t *nrows_out,
+                  StringInfo cols_out, StringInfo rows_out, StringInfo err_out)
+{
+    char *sql_cstr;
+    Oid *types = NULL;
+    Datum *vals = NULL;
+    char *nulls = NULL;
+    bool all_text = true;
+    int ret;
+
+    *status = 0;
+    *ncols_out = 0;
+    *nrows_out = 0;
+
+    if (!sql || sql_len == 0)
+    {
+        *status = 400;
+        appendStringInfoString(err_out, "missing sql");
+        return;
+    }
+
+    if (search_path && search_path[0] != '\0')
+        set_config_option("search_path", search_path, PGC_USERSET, PGC_S_SESSION,
+                          GUC_ACTION_LOCAL, true, 0, false);
+
+    if (!decode_bin_args(args_buf, args_len, nargs, &types, &vals, &nulls, &all_text))
+    {
+        *status = 400;
+        appendStringInfoString(err_out, "malformed binary args");
+        return;
+    }
+
+    sql_cstr = palloc(sql_len + 1);
+    memcpy(sql_cstr, sql, sql_len);
+    sql_cstr[sql_len] = '\0';
+
+    SPI_connect();
+    ret = run_bin_sql(sql_cstr, nargs, types, vals, nulls, all_text, read_only);
+    if (ret < 0)
+    {
+        SPI_finish();
+        *status = 500;
+        appendStringInfo(err_out, "SPI error %d", ret);
+        return;
+    }
+
+    if (SPI_tuptable != NULL)
+    {
+        uint32_t natts = (uint32_t) SPI_tuptable->tupdesc->natts;
+        uint64_t nrows = (uint64_t) SPI_processed;
+        uint32_t j;
+        uint64_t i;
+
+        *ncols_out = natts;
+        *nrows_out = nrows;
+
+        for (j = 0; j < natts; j++)
+        {
+            const char *colname = NameStr(TupleDescAttr(SPI_tuptable->tupdesc, j)->attname);
+            size_t clen = strlen(colname);
+            Oid coloid = SPI_gettypeid(SPI_tuptable->tupdesc, (int) j + 1);
+            if (clen > 0xFFFFu)
+                clen = 0xFFFFu;
+            append_u32_le(cols_out, (uint32_t) coloid);
+            append_u16_le(cols_out, (uint16_t) clen);
+            appendBinaryStringInfo(cols_out, colname, (int) clen);
+        }
+
+        for (i = 0; i < nrows; i++)
+        {
+            for (j = 0; j < natts; j++)
+            {
+                char *value = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, (int) j + 1);
+                if (value == NULL)
+                    appendStringInfoChar(rows_out, 1);
+                else
+                {
+                    uint32_t vlen = (uint32_t) strlen(value);
+                    appendStringInfoChar(rows_out, 0);
+                    append_u32_le(rows_out, vlen);
+                    if (vlen > 0)
+                        appendBinaryStringInfo(rows_out, value, (int) vlen);
+                }
+            }
+        }
+    }
+
+    SPI_finish();
+    *status = 0;
+}
+
+void
+zap_bin_sql_exec(const char *sql, uint32_t sql_len,
+                 const uint8_t *args_buf, uint32_t args_len, uint32_t nargs,
+                 const char *search_path, bool read_only,
+                 uint32_t *status, uint64_t *affected_out, StringInfo err_out)
+{
+    char *sql_cstr;
+    Oid *types = NULL;
+    Datum *vals = NULL;
+    char *nulls = NULL;
+    bool all_text = true;
+    int ret;
+
+    *status = 0;
+    *affected_out = 0;
+
+    if (!sql || sql_len == 0)
+    {
+        *status = 400;
+        appendStringInfoString(err_out, "missing sql");
+        return;
+    }
+
+    if (search_path && search_path[0] != '\0')
+        set_config_option("search_path", search_path, PGC_USERSET, PGC_S_SESSION,
+                          GUC_ACTION_LOCAL, true, 0, false);
+
+    if (!decode_bin_args(args_buf, args_len, nargs, &types, &vals, &nulls, &all_text))
+    {
+        *status = 400;
+        appendStringInfoString(err_out, "malformed binary args");
+        return;
+    }
+
+    sql_cstr = palloc(sql_len + 1);
+    memcpy(sql_cstr, sql, sql_len);
+    sql_cstr[sql_len] = '\0';
+
+    SPI_connect();
+    ret = run_bin_sql(sql_cstr, nargs, types, vals, nulls, all_text, read_only);
+    if (ret < 0)
+    {
+        SPI_finish();
+        *status = 500;
+        appendStringInfo(err_out, "SPI error %d", ret);
+        return;
+    }
+
+    *affected_out = (uint64_t) SPI_processed;
+    SPI_finish();
+    *status = 0;
 }
 
 /*

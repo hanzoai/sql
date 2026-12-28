@@ -5,6 +5,7 @@
 
 MODULE_big = zap_fdw
 OBJS = zap_listener.o zap_spi.o zap_kv.o
+SHLIB_LINK = -lssl -lcrypto
 
 EXTENSION = zap_fdw
 DATA = zap_fdw--1.0.sql

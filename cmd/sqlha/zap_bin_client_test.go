@@ -1,0 +1,347 @@
+// Copyright 2025-2026 Hanzo AI Inc. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func pickFreePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pick free port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func findLocalPG19AndZapFDW(t *testing.T) (pgBinDir, zapLibDir string) {
+	t.Helper()
+	pgCfg, err := exec.LookPath("pg_config")
+	if err != nil {
+		t.Skip("pg_config not found; skipping live zap_fdw Pure-PQ mTLS test")
+	}
+	out, err := exec.Command(pgCfg, "--bindir").Output()
+	if err != nil {
+		t.Skipf("pg_config --bindir failed: %v", err)
+	}
+	pgBinDir = strings.TrimSpace(string(out))
+
+	zapLibDir, err = filepath.Abs(filepath.Join("..", "..", "contrib", "zap_fdw"))
+	if err != nil {
+		t.Fatalf("abs zap_fdw path: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(zapLibDir, "zap_fdw.dylib")); err != nil {
+		if _, err2 := os.Stat(filepath.Join(zapLibDir, "zap_fdw.so")); err2 != nil {
+			t.Skip("zap_fdw shared library not built in contrib/zap_fdw; skipping live test")
+		}
+	}
+	return pgBinDir, zapLibDir
+}
+
+// TestZapFDW_PurePQmTLS_BinarySQL_E2E boots a real PostgreSQL 19 instance
+// loading our compiled zap_fdw with HANZO_ZAP_REQUIRE_PQ=true and FIPS 204
+// ML-DSA-65 certificates, then proves:
+//  1. Native binary SQL ZAP opcodes (PING, EXEC, QUERY, BEGIN/EXEC/COMMIT,
+//     BEGIN/EXEC/ROLLBACK, search_path, NULL + typed OID args) work end-to-end
+//     over Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA-65).
+//  2. Raw plaintext TCP and raw HTTP/1.1 requests are rejected fail-closed.
+//  3. Classical TLS curves (P-256, X25519), hybrid X25519MLKEM768, TLS 1.2,
+//     missing client cert, untrusted CA, and ECDSA client certs are rejected.
+//  4. Legacy JSON-in-ZAP frames are rejected when SQL_ZAP_DISABLE_JSON=true.
+func TestZapFDW_PurePQmTLS_BinarySQL_E2E(t *testing.T) {
+	pgBinDir, zapLibDir := findLocalPG19AndZapFDW(t)
+	pki := generateMLDSA65PKI(t)
+	ecdsaPKI := generateTestPKI(t)
+	roguePKI := generateMLDSA65PKI(t)
+
+	workDir, err := os.MkdirTemp("/tmp", "zappq-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(workDir) })
+	dataDir := filepath.Join(workDir, "data")
+	pgPort := pickFreePort(t)
+	zapPort := pickFreePort(t)
+	zapAddr := fmt.Sprintf("127.0.0.1:%d", zapPort)
+
+	initCmd := exec.Command(filepath.Join(pgBinDir, "initdb"), "--no-sync", "-D", dataDir, "-U", "postgres")
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("initdb failed: %v\n%s", err, string(out))
+	}
+
+	confAppend := fmt.Sprintf(`
+port = %d
+listen_addresses = ''
+unix_socket_directories = '%s'
+fsync = off
+shared_preload_libraries = 'zap_fdw'
+dynamic_library_path = '%s:$libdir'
+zap.enabled = on
+zap.listen_address = '127.0.0.1'
+zap.port = %d
+zap.database = 'postgres'
+zap.workers = 1
+zap.tx_workers = 2
+`, pgPort, workDir, zapLibDir, zapPort)
+
+	f, err := os.OpenFile(filepath.Join(dataDir, "postgresql.conf"), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("open postgresql.conf: %v", err)
+	}
+	if _, err := f.WriteString(confAppend); err != nil {
+		_ = f.Close()
+		t.Fatalf("write postgresql.conf: %v", err)
+	}
+	_ = f.Close()
+
+	logFile := filepath.Join(workDir, "pg.log")
+	pgCtl := filepath.Join(pgBinDir, "pg_ctl")
+	startCmd := exec.Command(pgCtl, "-D", dataDir, "-l", logFile, "-w", "start")
+	startCmd.Env = append(os.Environ(),
+		"HANZO_ZAP_REQUIRE_PQ=true",
+		"SQL_ZAP_TLS_CERT="+pki.serverCertPath,
+		"SQL_ZAP_TLS_KEY="+pki.serverKeyPath,
+		"SQL_ZAP_TLS_CA="+pki.caCertPath,
+		"SQL_ZAP_DISABLE_JSON=true",
+	)
+	if out, err := startCmd.CombinedOutput(); err != nil {
+		logBytes, _ := os.ReadFile(logFile)
+		t.Fatalf("pg_ctl start failed: %v\n%s\npg.log:\n%s", err, string(out), string(logBytes))
+	}
+	t.Cleanup(func() {
+		_ = exec.Command(pgCtl, "-D", dataDir, "-m", "immediate", "stop").Run()
+		if t.Failed() {
+			if logBytes, err := os.ReadFile(logFile); err == nil {
+				t.Logf("pg.log:\n%s", string(logBytes))
+			}
+		}
+	})
+
+	client, err := NewSQLBinClient(SQLBinClientConfig{
+		Addr:       zapAddr,
+		CertFile:   pki.clientCertPath,
+		KeyFile:    pki.clientKeyPath,
+		CAFile:     pki.caCertPath,
+		ServerName: "localhost",
+	})
+	if err != nil {
+		t.Fatalf("NewSQLBinClient: %v", err)
+	}
+
+	// Wait for zap_fdw statement worker to bind and serve Pure-PQ mTLS 1.3.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var version string
+	var inRec bool
+	var lastErr error
+	for i := 0; i < 30; i++ {
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, 2*time.Second)
+		version, inRec, err = client.Ping(attemptCtx)
+		attemptCancel()
+		if err == nil {
+			break
+		}
+		lastErr = err
+		time.Sleep(150 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("zap_fdw never answered Pure-PQ PING: %v", lastErr)
+	}
+	if !strings.Contains(version, "PostgreSQL 19") {
+		t.Fatalf("PING version = %q, want PostgreSQL 19", version)
+	}
+	if inRec {
+		t.Fatalf("PING reported inRecovery=true on primary")
+	}
+
+	// 1. Native binary SQL EXEC + QUERY (typed OIDs, NULL, tenant search_path).
+	if _, err := client.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS tenant_pq", ""); err != nil {
+		t.Fatalf("CREATE SCHEMA: %v", err)
+	}
+	if _, err := client.Exec(ctx, "CREATE TABLE items (id bigint PRIMARY KEY, name text, note text)", "tenant_pq"); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	aff, err := client.Exec(ctx, "INSERT INTO items (id, name, note) VALUES ($1, $2, $3)", "tenant_pq",
+		SQLArg{OID: 20, Value: []byte("42")}, // INT8OID
+		TextArg("quantum-safe"),
+		NullArg(),
+	)
+	if err != nil || aff != 1 {
+		t.Fatalf("INSERT affected=%d err=%v, want 1, nil", aff, err)
+	}
+
+	rs, err := client.Query(ctx, "SELECT id, name, note FROM items WHERE id = $1", "tenant_pq", true,
+		SQLArg{OID: 20, Value: []byte("42")},
+	)
+	if err != nil {
+		t.Fatalf("SELECT: %v", err)
+	}
+	if len(rs.Columns) != 3 || rs.Columns[0].Name != "id" || rs.Columns[0].OID != 20 || len(rs.Rows) != 1 {
+		t.Fatalf("unexpected result set: cols=%+v nrows=%d", rs.Columns, len(rs.Rows))
+	}
+	if string(rs.Rows[0][0].Value) != "42" || string(rs.Rows[0][1].Value) != "quantum-safe" || !rs.Rows[0][2].Null {
+		t.Fatalf("unexpected row values: %+v", rs.Rows[0])
+	}
+
+	// 2. Multi-statement Pure-PQ mTLS transaction (COMMIT + ROLLBACK via TLS tx bridge).
+	tx, err := client.Begin(ctx, SQLIsoSerializable)
+	if err != nil {
+		t.Fatalf("Begin commit tx: %v", err)
+	}
+	if _, err := tx.Exec(ctx, "INSERT INTO items (id, name, note) VALUES ($1, $2, $3)", "tenant_pq",
+		SQLArg{OID: 20, Value: []byte("77")}, TextArg("committed-tx"), TextArg("ok"),
+	); err != nil {
+		t.Fatalf("tx Exec: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("tx Commit: %v", err)
+	}
+
+	tx2, err := client.Begin(ctx, SQLIsoSerializable)
+	if err != nil {
+		t.Fatalf("Begin rollback tx: %v", err)
+	}
+	if _, err := tx2.Exec(ctx, "INSERT INTO items (id, name, note) VALUES ($1, $2, $3)", "tenant_pq",
+		SQLArg{OID: 20, Value: []byte("99")}, TextArg("rolled-back"), TextArg("nope"),
+	); err != nil {
+		t.Fatalf("tx2 Exec: %v", err)
+	}
+	if err := tx2.Rollback(ctx); err != nil {
+		t.Fatalf("tx2 Rollback: %v", err)
+	}
+
+	rs2, err := client.Query(ctx, "SELECT count(*) FROM items", "tenant_pq", true)
+	if err != nil || len(rs2.Rows) != 1 || string(rs2.Rows[0][0].Value) != "2" {
+		t.Fatalf("count after commit+rollback = %+v err=%v, want 2", rs2, err)
+	}
+
+	// 3. Reject legacy JSON-in-ZAP frame (type=1) when SQL_ZAP_DISABLE_JSON=true.
+	t.Run("reject_legacy_json_frame", func(t *testing.T) {
+		conn, err := client.dialPurePQ(ctx)
+		if err != nil {
+			t.Fatalf("dialPurePQ: %v", err)
+		}
+		defer conn.Close()
+		frame := make([]byte, 4+ZapSQLHeaderSize+48)
+		binary.BigEndian.PutUint32(frame[0:4], ZapSQLHeaderSize+48)
+		copy(frame[4:8], ZapSQLMagic)
+		binary.LittleEndian.PutUint16(frame[8:10], 1)
+		binary.LittleEndian.PutUint16(frame[10:12], 1<<8) // ZAP_FRAME_REQUEST
+		binary.LittleEndian.PutUint32(frame[12:16], ZapSQLRootOffset)
+		binary.LittleEndian.PutUint32(frame[16:20], ZapSQLHeaderSize+48)
+		resp, err := client.exchange(ctx, conn, frame)
+		if err != nil {
+			t.Fatalf("exchange legacy frame: %v", err)
+		}
+		if resp.status == 0 {
+			t.Fatalf("expected legacy JSON frame to be rejected, got status=0")
+		}
+	})
+
+	// 4. Reject raw HTTP/1.1 inside TLS!
+	t.Run("reject_http_inside_tls", func(t *testing.T) {
+		conn, err := client.dialPurePQ(ctx)
+		if err != nil {
+			t.Fatalf("dialPurePQ: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = conn.Write([]byte("POST /query HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+		buf := make([]byte, 16)
+		if n, rerr := conn.Read(buf); rerr == nil && n > 0 {
+			t.Fatalf("expected HTTP/1.1 over TLS to be closed, got %q", string(buf[:n]))
+		}
+	})
+
+	// 5. Reject raw plaintext TCP & plaintext HTTP!
+	t.Run("reject_plaintext_tcp", func(t *testing.T) {
+		raw, err := net.DialTimeout("tcp", zapAddr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("tcp dial: %v", err)
+		}
+		defer raw.Close()
+		_ = raw.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = raw.Write([]byte("POST /query HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+		buf := make([]byte, 64)
+		if n, rerr := raw.Read(buf); rerr == nil && n > 0 && strings.HasPrefix(string(buf[:n]), "HTTP/") {
+			t.Fatalf("plaintext HTTP unexpectedly answered: %q", string(buf[:n]))
+		}
+	})
+
+	// 6. Reject classical curves (P-256, X25519), hybrid X25519MLKEM768, and TLS 1.2.
+	for _, tc := range []struct {
+		name  string
+		minV  uint16
+		maxV  uint16
+		curve tls.CurveID
+	}{
+		{"classical_P256", tls.VersionTLS13, tls.VersionTLS13, tls.CurveP256},
+		{"classical_X25519", tls.VersionTLS13, tls.VersionTLS13, tls.X25519},
+		{"hybrid_X25519MLKEM768", tls.VersionTLS13, tls.VersionTLS13, tls.X25519MLKEM768},
+		{"tls12", tls.VersionTLS12, tls.VersionTLS12, tls.CurveP256},
+	} {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			cfg := &tls.Config{
+				Certificates:     []tls.Certificate{pki.clientCert},
+				RootCAs:          pki.rootPool,
+				ServerName:       "localhost",
+				MinVersion:       tc.minV,
+				MaxVersion:       tc.maxV,
+				CurvePreferences: []tls.CurveID{tc.curve},
+			}
+			conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", zapAddr, cfg)
+			if err == nil {
+				_ = conn.Close()
+				t.Fatalf("%s unexpectedly succeeded; Pure-PQ MLKEM1024 must reject it", tc.name)
+			}
+		})
+	}
+
+	// 7. Reject missing client cert, untrusted ML-DSA CA, and classical ECDSA client cert.
+	for _, tc := range []struct {
+		name  string
+		certs []tls.Certificate
+	}{
+		{"no_client_cert", nil},
+		{"untrusted_mldsa_ca", []tls.Certificate{roguePKI.clientCert}},
+		{"classical_ecdsa_client", []tls.Certificate{ecdsaPKI.clientCert}},
+	} {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			cfg := &tls.Config{
+				Certificates:     tc.certs,
+				RootCAs:          pki.rootPool,
+				ServerName:       "localhost",
+				MinVersion:       tls.VersionTLS13,
+				MaxVersion:       tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tls.MLKEM1024},
+			}
+			conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", zapAddr, cfg)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			_, _ = conn.Write(EncodeSQLBinRequest(ZapOpSQLPing, 0, "", "", nil))
+			buf := make([]byte, 32)
+			if n, rerr := conn.Read(buf); rerr == nil && n > 0 {
+				t.Fatalf("%s was not rejected (read %d bytes)", tc.name, n)
+			}
+		})
+	}
+}

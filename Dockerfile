@@ -250,10 +250,13 @@ COPY sqlha.sh /usr/local/bin/sqlha
 # Declarative role/database reconciler
 COPY bin/reconcile /usr/local/bin/reconcile
 
-# No image ships that tells a ZAP client a write succeeded when it did not.
+# No image ships that tells a ZAP client a write succeeded when it did not,
+# or serves ZAP without OpenSSL 3.5+ Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA).
 # Its own loopback: two builds on one host must not reach each other's server.
 RUN --network=none --mount=type=bind,source=contrib/zap_fdw/verify-fence.sh,target=/tmp/verify-fence.sh \
-    gosu sql sh /tmp/verify-fence.sh "${SQL_PREFIX}/bin"
+    --mount=type=bind,source=contrib/zap_fdw/verify-pq-zap.sh,target=/tmp/verify-pq-zap.sh \
+    gosu sql sh /tmp/verify-fence.sh "${SQL_PREFIX}/bin" \
+    && gosu sql sh /tmp/verify-pq-zap.sh "${SQL_PREFIX}/bin"
 
 # Build-time verification: GA 19.0 (Hanzo SQL), OpenSSL 3.5+ ML-KEM, shared library
 # integrity, and live Pure-PQ ML-DSA-65 + ML-KEM + SCRAM-SHA-256-PLUS channel binding.

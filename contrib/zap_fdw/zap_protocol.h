@@ -1,21 +1,29 @@
 /*
- * zap_protocol.h — canonical ZAP-HTTP wire codec for hanzo/sql.
+ * zap_protocol.h — canonical binary ZAP wire codec for hanzo/sql.
  *
- * Implements the transport and frame codec of github.com/zap-proto/http
- * (transport.go, codec.go, wire.go), the one internal transport the ORM,
- * gateway, and ingress speak. hanzo/sql answers it natively so a client using
- * hanzoai/orm's ZAP driver talks to Postgres with no sidecar.
+ * Implements two length-prefixed binary ZAP frame families over Pure-PQ mTLS 1.3
+ * (MLKEM1024 + FIPS 204 ML-DSA):
+ *
+ *   1. Native Binary SQL ZAP opcodes (0x10..0x1F) — zero HTTP, zero JSON:
+ *      ZAP_OP_SQL_QUERY    (0x10): parameterized SQL query -> binary typed columns + rows
+ *      ZAP_OP_SQL_EXEC     (0x11): parameterized SQL DML/DDL -> binary affected row count
+ *      ZAP_OP_SQL_BEGIN    (0x12): open transaction with binary isolation code
+ *      ZAP_OP_SQL_COMMIT   (0x13): commit transaction (Quasar write-fenced)
+ *      ZAP_OP_SQL_ROLLBACK (0x14): roll back transaction
+ *      ZAP_OP_SQL_PING     (0x15): binary liveness/recovery probe
+ *      ZAP_OP_SQL_RESP     (0x1F): binary SQL response frame
+ *
+ *   2. Legacy ZAP-HTTP compatibility frames (type 1=request, 2=response) for
+ *      existing hanzoai/orm & hanzoai/iam clients during zero-downtime rollout
+ *      (disableable via zap.allow_legacy_json=off / SQL_ZAP_DISABLE_JSON=true).
  *
  * Transport: each message is one length-prefixed frame — a 4-byte BIG-ENDIAN
- * length N followed by N frame bytes.
+ * length N followed by N frame bytes (never HTTP/1.x plaintext).
  *
- * Frame: a zap-proto/go message — a 16-byte header then a root object.
- *   header: [0:4] "ZAP\0"  [4:6] version u16 LE  [6:8] flags u16 LE
- *           [8:12] rootOffset u32 LE (=16)  [12:16] size u32 LE (= frame length)
- *   type = flags >> 8 (request=1, response=2).
- *   root object: a fixed 48-byte section of 8-byte {relOffset u32 LE, length u32
- *   LE} slots; a non-empty field's bytes sit in the variable tail at
- *   slot+relOffset, an empty field is a zeroed {0,0} slot.
+ * Frame header (16 bytes):
+ *   [0:4] "ZAP\0"  [4:6] version u16 LE  [6:8] flags u16 LE
+ *   [8:12] rootOffset u32 LE (=16)  [12:16] size u32 LE (= frame length)
+ *   type = flags >> 8.
  */
 #ifndef ZAP_PROTOCOL_H
 #define ZAP_PROTOCOL_H
@@ -28,11 +36,46 @@
 #define ZAP_HEADER_SIZE  16
 #define ZAP_ROOT_OFFSET  16
 
-/* frame type (flags >> 8) */
+/* Legacy ZAP-HTTP compatibility frame types (flags >> 8) */
 #define ZAP_FRAME_REQUEST  1
 #define ZAP_FRAME_RESPONSE 2
 
-/* request root object slots */
+/* Native Binary SQL ZAP opcodes (flags >> 8, zero HTTP, zero JSON) */
+#define ZAP_OP_SQL_QUERY    0x10
+#define ZAP_OP_SQL_EXEC     0x11
+#define ZAP_OP_SQL_BEGIN    0x12
+#define ZAP_OP_SQL_COMMIT   0x13
+#define ZAP_OP_SQL_ROLLBACK 0x14
+#define ZAP_OP_SQL_PING     0x15
+#define ZAP_OP_SQL_RESP     0x1F
+
+/* Native Binary SQL request flags */
+#define ZAP_SQL_FLAG_READ_ONLY  0x00000001u
+#define ZAP_SQL_ISO_SHIFT       1u
+#define ZAP_SQL_ISO_MASK        0x07u
+#define ZAP_SQL_ISO_READ_COMMITTED  0u
+#define ZAP_SQL_ISO_REPEATABLE_READ 1u
+#define ZAP_SQL_ISO_SERIALIZABLE    2u
+
+/* Native Binary SQL request root object slots (32 bytes) */
+#define ZAP_BIN_REQ_FLAGS       0   /* u32 LE */
+#define ZAP_BIN_REQ_NARGS       4   /* u32 LE */
+#define ZAP_BIN_REQ_SQL         8   /* {relOff u32, len u32} UTF-8 SQL */
+#define ZAP_BIN_REQ_ARGS        16  /* {relOff u32, len u32} packed binary args */
+#define ZAP_BIN_REQ_SEARCH_PATH 24  /* {relOff u32, len u32} optional search_path */
+#define ZAP_BIN_REQ_SLOTSIZE    32
+
+/* Native Binary SQL response root object slots (48 bytes) */
+#define ZAP_BIN_RESP_STATUS     0   /* u32 LE (0=OK, 400/409/500=error) */
+#define ZAP_BIN_RESP_NCOLS      4   /* u32 LE */
+#define ZAP_BIN_RESP_ROWS       8   /* u64 LE (nrows / rows_affected / in_recovery) */
+#define ZAP_BIN_RESP_SQLSTATE   16  /* {relOff u32, len u32} 5-char SQLSTATE or PG version */
+#define ZAP_BIN_RESP_META       24  /* {relOff u32, len u32} column descriptors (OK) or error msg (err) */
+#define ZAP_BIN_RESP_DATA       32  /* {relOff u32, len u32} packed binary rows */
+#define ZAP_BIN_RESP_RESERVED   40  /* u64 LE reserved */
+#define ZAP_BIN_RESP_SLOTSIZE   48
+
+/* Legacy ZAP-HTTP request root object slots */
 #define ZAP_REQ_METHOD   0
 #define ZAP_REQ_TARGET   8
 #define ZAP_REQ_PROTO    16
@@ -41,7 +84,7 @@
 #define ZAP_REQ_TRAILER  40
 #define ZAP_REQ_SLOTSIZE 48
 
-/* response root object slots */
+/* Legacy ZAP-HTTP response root object slots */
 #define ZAP_RESP_STATUS   0   /* u16 scalar */
 #define ZAP_RESP_REASON   8
 #define ZAP_RESP_PROTO    16
@@ -58,12 +101,19 @@ static inline uint32_t zap_rd_u32(const uint8_t *b) {
     return (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
            ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
 }
+static inline uint64_t zap_rd_u64(const uint8_t *b) {
+    return (uint64_t)zap_rd_u32(b) | ((uint64_t)zap_rd_u32(b + 4) << 32);
+}
 static inline void zap_wr_u16(uint8_t *b, uint16_t v) {
     b[0] = v & 0xFF; b[1] = (v >> 8) & 0xFF;
 }
 static inline void zap_wr_u32(uint8_t *b, uint32_t v) {
     b[0] = v & 0xFF; b[1] = (v >> 8) & 0xFF;
     b[2] = (v >> 16) & 0xFF; b[3] = (v >> 24) & 0xFF;
+}
+static inline void zap_wr_u64(uint8_t *b, uint64_t v) {
+    zap_wr_u32(b, (uint32_t)(v & 0xFFFFFFFFu));
+    zap_wr_u32(b + 4, (uint32_t)(v >> 32));
 }
 
 /* big-endian length prefix (transport) */
@@ -76,12 +126,25 @@ static inline void zap_wr_u32be(uint8_t *b, uint32_t v) {
     b[2] = (v >> 8) & 0xFF; b[3] = v & 0xFF;
 }
 
+/* Detect raw HTTP/1.x prefix bytes so plaintext/HTTP probes are rejected immediately. */
+static inline bool zap_looks_like_http(const uint8_t hdr[4]) {
+    return (memcmp(hdr, "GET ", 4) == 0 ||
+            memcmp(hdr, "POST", 4) == 0 ||
+            memcmp(hdr, "PUT ", 4) == 0 ||
+            memcmp(hdr, "HEAD", 4) == 0 ||
+            memcmp(hdr, "DELE", 4) == 0 ||
+            memcmp(hdr, "OPTI", 4) == 0 ||
+            memcmp(hdr, "PATC", 4) == 0 ||
+            memcmp(hdr, "HTTP", 4) == 0);
+}
+
 /*
- * Validate a frame's header and return the root object offset and frame size.
- * Returns 0 on success, -1 if the frame is malformed or not want_type.
+ * Parse and validate a frame's 16-byte ZAP header, returning type, root, and size.
+ * Returns 0 on success, -1 if the frame is malformed.
  */
-static inline int zap_frame_root(const uint8_t *f, uint32_t flen, int want_type,
-                                 uint32_t *root_out, uint32_t *size_out) {
+static inline int zap_frame_header(const uint8_t *f, uint32_t flen,
+                                   uint16_t *type_out, uint32_t *root_out,
+                                   uint32_t *size_out) {
     uint16_t ver, type;
     uint32_t size, root;
 
@@ -96,14 +159,27 @@ static inline int zap_frame_root(const uint8_t *f, uint32_t flen, int want_type,
     if (size < ZAP_HEADER_SIZE || size > flen)
         return -1;
     type = zap_rd_u16(f + 6) >> 8;
-    if (type != (uint16_t)want_type)
-        return -1;
     root = zap_rd_u32(f + 8);
     if (root < ZAP_HEADER_SIZE || root >= size)
         return -1;
 
+    *type_out = type;
     *root_out = root;
     *size_out = size;
+    return 0;
+}
+
+/*
+ * Validate a frame's header and require want_type.
+ * Returns 0 on success, -1 if the frame is malformed or not want_type.
+ */
+static inline int zap_frame_root(const uint8_t *f, uint32_t flen, int want_type,
+                                 uint32_t *root_out, uint32_t *size_out) {
+    uint16_t type;
+    if (zap_frame_header(f, flen, &type, root_out, size_out) < 0)
+        return -1;
+    if (type != (uint16_t)want_type)
+        return -1;
     return 0;
 }
 
@@ -125,6 +201,10 @@ static inline const uint8_t *zap_read_var(const uint8_t *f, uint32_t size,
 
     *len_out = len;
     return f + abs;
+}
+
+static inline bool zap_is_native_sql_op(uint16_t type) {
+    return type >= ZAP_OP_SQL_QUERY && type <= ZAP_OP_SQL_PING;
 }
 
 #endif /* ZAP_PROTOCOL_H */
