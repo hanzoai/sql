@@ -249,12 +249,12 @@ static void
 zap_resolve_listen(char *addr_out, size_t addr_out_sz, int *port_out)
 {
     const char *bind_addr = (zap_listen_address && zap_listen_address[0] != '\0')
-                            ? zap_listen_address : "0.0.0.0";
+                            ? zap_listen_address : "127.0.0.1";
     int port = zap_port;
     const char *env_listen = getenv("SQL_ZAP_LISTEN");
 
     if (env_listen && env_listen[0] != '\0' &&
-        strcmp(bind_addr, "0.0.0.0") == 0 && port == 9651)
+        strcmp(bind_addr, "127.0.0.1") == 0 && port == 9651)
     {
         const char *colon = strrchr(env_listen, ':');
         if (colon)
@@ -1995,8 +1995,8 @@ _PG_init(void)
                              NULL, &zap_enabled, false,
                              PGC_POSTMASTER, 0, NULL, NULL, NULL);
     DefineCustomStringVariable("zap.listen_address",
-                               "IPv4 address the ZAP listener binds (default \"0.0.0.0\").",
-                               NULL, &zap_listen_address, "0.0.0.0",
+                               "IPv4 address the ZAP listener binds (default \"127.0.0.1\").",
+                               NULL, &zap_listen_address, "127.0.0.1",
                                PGC_POSTMASTER, 0, NULL, NULL, NULL);
     DefineCustomIntVariable("zap.port",
                             "Port the ZAP listener binds.",
