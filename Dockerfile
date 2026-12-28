@@ -69,9 +69,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-# Verify OpenSSL 3.5+ native FIPS 203 ML-KEM support before compiling
+# Verify OpenSSL 3.5+ native FIPS 203 Pure-PQ MLKEM1024 support before compiling
 RUN openssl version \
-    && openssl list -kem-algorithms | grep -q 'X25519MLKEM768' \
     && openssl list -kem-algorithms | grep -q 'MLKEM1024'
 
 # Copy this repository's Hanzo SQL 19.0 GA C source fork into /usr/src/hanzo-sql
@@ -265,7 +264,6 @@ chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/sqlha /usr/local/bin/reconc
 /usr/local/bin/sqld --version | tee /dev/stderr | grep -Eq '19\.[0-9]+ \(Hanzo SQL\)'
 ! /usr/local/bin/sqld --version | grep -qi 'beta'
 openssl version
-openssl list -kem-algorithms | grep -q 'X25519MLKEM768'
 openssl list -kem-algorithms | grep -q 'MLKEM1024'
 for so in vector.so pg_cron.so postgis-3.so zap_fdw.so hanzo_iam.so; do
     ! ldd "${SQL_PREFIX}/lib/${so}" | grep -q 'not found'
@@ -279,7 +277,7 @@ chown sql:sql "$TDIR/tls/server.key" "$TDIR/tls/server.crt"
 chmod 0600 "$TDIR/tls/server.key"
 gosu sql "${SQL_PREFIX}/bin/hanzo-sql-init" -D "$TDIR/data" -U hanzo --auth-local=trust --auth-host=scram-sha-256 >/dev/null
 gosu sql "${SQL_PREFIX}/bin/hanzo-sql-ctl" -D "$TDIR/data" -l "$TDIR/sql.log" \
-    -o "-p 15432 -k $TDIR -c listen_addresses=127.0.0.1 -c ssl=on -c ssl_min_protocol_version=TLSv1.3 -c ssl_groups=MLKEM1024:X25519MLKEM768 -c ssl_cert_file=$TDIR/tls/server.crt -c ssl_key_file=$TDIR/tls/server.key -c password_encryption=scram-sha-256 -c shared_preload_libraries='vector,pg_cron,zap_fdw'" \
+    -o "-p 15432 -k $TDIR -c listen_addresses=127.0.0.1 -c ssl=on -c ssl_min_protocol_version=TLSv1.3 -c ssl_groups=MLKEM1024 -c ssl_cert_file=$TDIR/tls/server.crt -c ssl_key_file=$TDIR/tls/server.key -c password_encryption=scram-sha-256 -c shared_preload_libraries='vector,pg_cron,zap_fdw'" \
     -w start
 gosu sql "${SQL_PREFIX}/bin/sql" -h "$TDIR" -p 15432 -U hanzo -d postgres -v ON_ERROR_STOP=1 \
     -c "ALTER ROLE hanzo WITH PASSWORD 'pq-selftest-pass';"

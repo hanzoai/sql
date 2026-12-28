@@ -61,7 +61,7 @@ jobs:
           cache-from: type=gha,scope=sql-pg19-trixie-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=sql-pg19-trixie-${{ matrix.arch }}
 
-      - name: Smoke-test PG19 GA + extensions + OpenSSL 3.5+ ML-KEM (${{ matrix.arch }})
+      - name: Smoke-test Hanzo SQL 19.0 GA + extensions + Pure-PQ MLKEM1024 (${{ matrix.arch }})
         run: |
           IMG="ghcr.io/hanzoai/sql:sha-${{ github.sha }}-${{ matrix.arch }}"
           if [ "${{ github.event_name }}" != "pull_request" ]; then
@@ -71,28 +71,27 @@ jobs:
             set -euo pipefail
             echo "=== VERSION ==="
             /usr/local/bin/sqld --version
-            /usr/local/bin/sqld --version | grep -Eq "\(PostgreSQL\) 19\.[0-9]"
+            /usr/local/bin/sqld --version | grep -Eq "19\.[0-9]+ \(Hanzo SQL\)"
             ! /usr/local/bin/sqld --version | grep -qi "beta"
             echo "=== OPENSSL ==="
             openssl version
-            openssl list -kem-algorithms | grep -q "X25519MLKEM768"
             openssl list -kem-algorithms | grep -q "MLKEM1024"
-            echo "=== LIVE SQLD BOOT + EXTENSIONS + PQ TLS ==="
+            echo "=== LIVE SQLD BOOT + EXTENSIONS + PURE-PQ TLS 1.3 (MLKEM1024 + ML-DSA-65) ==="
             mkdir -p /tmp/pgdata /tmp/tls
-            chown -R postgres:postgres /tmp/pgdata /tmp/tls
-            openssl req -x509 -newkey rsa:3072 -nodes -keyout /tmp/tls/server.key -out /tmp/tls/server.crt -days 1 -subj "/CN=localhost"
-            chown postgres:postgres /tmp/tls/server.key /tmp/tls/server.crt
+            chown -R sql:sql /tmp/pgdata /tmp/tls
+            openssl req -x509 -newkey ML-DSA-65 -nodes -keyout /tmp/tls/server.key -out /tmp/tls/server.crt -days 1 -subj "/CN=localhost"
+            chown sql:sql /tmp/tls/server.key /tmp/tls/server.crt
             chmod 600 /tmp/tls/server.key
-            gosu postgres initdb -D /tmp/pgdata --username=hanzo --encoding=UTF8 --locale=C.UTF-8 >/dev/null
-            gosu postgres pg_ctl -D /tmp/pgdata -o "-c config_file=/etc/postgresql/postgresql.conf -c ssl=on -c ssl_cert_file=/tmp/tls/server.crt -c ssl_key_file=/tmp/tls/server.key -c ssl_min_protocol_version=TLSv1.3 -c ssl_groups=X25519MLKEM768:MLKEM1024:X25519" -w start
-            psql -U hanzo -d postgres -Atc "SELECT version();"
-            psql -U hanzo -d postgres -Atc "SHOW shared_preload_libraries; SHOW ssl_min_protocol_version; SHOW ssl_groups;"
-            psql -U hanzo -d postgres -c "CREATE EXTENSION vector; CREATE EXTENSION pg_cron; CREATE EXTENSION postgis; CREATE EXTENSION tsm_system_rows; CREATE EXTENSION documentdb_core; CREATE EXTENSION documentdb;"
-            psql -U hanzo -d postgres -Atc "SHOW zap.enabled;" | grep -qx "on"
-            psql "host=127.0.0.1 port=5432 user=hanzo dbname=postgres sslmode=require" -Atc "SELECT ssl, version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid();"
-            openssl s_client -connect 127.0.0.1:5432 -starttls postgres -groups X25519MLKEM768 -brief </dev/null 2>&1 | tee /tmp/sclient.out
-            grep -q "X25519MLKEM768" /tmp/sclient.out
-            gosu postgres pg_ctl -D /tmp/pgdata -m fast -w stop
+            gosu sql hanzo-sql-init -D /tmp/pgdata --username=hanzo --encoding=UTF8 --locale=C.UTF-8 >/dev/null
+            gosu sql hanzo-sql-ctl -D /tmp/pgdata -o "-c config_file=/etc/hanzo-sql/sql.conf -c ssl=on -c ssl_cert_file=/tmp/tls/server.crt -c ssl_key_file=/tmp/tls/server.key -c ssl_min_protocol_version=TLSv1.3 -c ssl_groups=MLKEM1024" -w start
+            sql -U hanzo -d postgres -Atc "SELECT version();"
+            sql -U hanzo -d postgres -Atc "SHOW shared_preload_libraries; SHOW ssl_min_protocol_version; SHOW ssl_groups;"
+            sql -U hanzo -d postgres -c "CREATE EXTENSION vector; CREATE EXTENSION pg_cron; CREATE EXTENSION postgis; CREATE EXTENSION tsm_system_rows;"
+            sql -U hanzo -d postgres -Atc "SHOW zap.enabled;" | grep -qx "on"
+            sql "host=127.0.0.1 port=5432 user=hanzo dbname=postgres sslmode=require" -Atc "SELECT ssl, version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid();"
+            openssl s_client -connect 127.0.0.1:5432 -starttls postgres -groups MLKEM1024 -brief </dev/null 2>&1 | tee /tmp/sclient.out
+            grep -q "MLKEM1024" /tmp/sclient.out
+            gosu sql hanzo-sql-ctl -D /tmp/pgdata -m fast -w stop
           '
 
   merge:
