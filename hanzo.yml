@@ -1,12 +1,13 @@
-# ghcr.io/hanzoai/sql — GA PostgreSQL 19 on Debian 13 (trixie, OpenSSL 3.5+
-# native FIPS 203 ML-KEM) with PostGIS, pgvector, pg_cron, pg_documentdb,
-# zap_fdw, hanzo_iam, and native Go hanzo-sql-ha Quasar HA supervisor.
+# ghcr.io/hanzoai/sql — Hanzo SQL 19.0 GA compiled 100% from our C source fork
+# on Ubuntu 26.04 LTS (OpenSSL 3.5+ native FIPS 203 ML-KEM + io_uring AIO) with
+# PostGIS, pgvector, pg_cron, zap_fdw, hanzo_iam, and native Go hanzo-sql-ha
+# Quasar HA supervisor.
 #
 # version: is required here and cannot be derived by imgver from this C tree.
 # imgver takes max(declared, published) + a patch, so the series advances from here.
 #
 # No deploy:. universe pins the live tag.
-version: 19.0.3
+version: 19.0.4
 images:
   - name: sql
     context: .

@@ -31,7 +31,7 @@ import (
 
 const (
 	defaultSQLData        = "/var/lib/postgresql/data/pgdata"
-	defaultSQLConfigFile  = "/etc/postgresql/postgresql.conf"
+	defaultSQLConfigFile  = "/etc/hanzo-sql/sql.conf"
 	defaultSQLSocketDir   = "/var/run/postgresql"
 	defaultSQLPort        = 5432
 	defaultSQLDB          = "postgres"
@@ -1170,6 +1170,11 @@ func (s *Supervisor) buildReplicationConnInfo(primaryAddr string) string {
 		fmt.Sprintf("port=%d", port),
 		fmt.Sprintf("user=%s", escapeConnInfoValue(s.cfg.ReplicationUser)),
 		fmt.Sprintf("application_name=%s", escapeConnInfoValue(s.cfg.NodeID)),
+		"connect_timeout=5",
+		"keepalives=1",
+		"keepalives_idle=10",
+		"keepalives_interval=5",
+		"keepalives_count=3",
 	}
 	if s.cfg.ReplicationPassword != "" {
 		parts = append(parts, fmt.Sprintf("password=%s", escapeConnInfoValue(s.cfg.ReplicationPassword)))
@@ -1184,6 +1189,7 @@ func (s *Supervisor) buildRewindSourceConnInfo(primaryAddr string) string {
 		fmt.Sprintf("port=%d", port),
 		fmt.Sprintf("user=%s", escapeConnInfoValue(s.cfg.User)),
 		fmt.Sprintf("dbname=%s", escapeConnInfoValue(s.cfg.DB)),
+		"connect_timeout=5",
 	}
 	if s.cfg.Password != "" {
 		parts = append(parts, fmt.Sprintf("password=%s", escapeConnInfoValue(s.cfg.Password)))

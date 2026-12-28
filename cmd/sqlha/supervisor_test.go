@@ -242,7 +242,7 @@ func baseTestConfig(nodeID, addr string) Config {
 		NodeID:              nodeID,
 		AdvertiseAddr:       addr,
 		DataDir:             "/var/lib/postgresql/data/pgdata",
-		ConfigFile:          "/etc/postgresql/postgresql.conf",
+		ConfigFile:          "/etc/hanzo-sql/sql.conf",
 		SocketDir:           "/var/run/postgresql",
 		Port:                5432,
 		User:                "hanzo",
@@ -500,8 +500,10 @@ func TestStandbyPromotionOnlyAfterQuasarCASWinAndHighestLSN(t *testing.T) {
 	if sup1.Status().Role != RoleStandby || sup2.Status().Role != RoleStandby {
 		t.Fatalf("expected both standby, got %s / %s", sup1.Status().Role, sup2.Status().Role)
 	}
-	if !strings.Contains(proc2.primaryConnInfo, "host=10.0.0.10") {
-		t.Fatalf("expected primary_conninfo pointing at 10.0.0.10, got %q", proc2.primaryConnInfo)
+	if !strings.Contains(proc2.primaryConnInfo, "host=10.0.0.10") ||
+		!strings.Contains(proc2.primaryConnInfo, "keepalives_idle=10") ||
+		!strings.Contains(proc2.primaryConnInfo, "connect_timeout=5") {
+		t.Fatalf("expected primary_conninfo pointing at 10.0.0.10 with fast keepalives, got %q", proc2.primaryConnInfo)
 	}
 
 	// Expire sql-0's lease.

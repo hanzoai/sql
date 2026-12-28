@@ -1,6 +1,6 @@
 services:
   sql:
-    image: ghcr.io/hanzoai/sql:19.0.2
+    image: ghcr.io/hanzoai/sql:19.0.4
     container_name: hanzo-sql
     ports:
       - "5432:5432"
@@ -14,14 +14,14 @@ services:
       SQL_PASSWORD: ${SQL_PASSWORD:-hanzo_dev}
       SQL_DATA: /var/lib/postgresql/data/pgdata
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${SQL_USER:-hanzo} -d ${SQL_DB:-hanzo}"]
+      test: ["CMD-SHELL", "hanzo-sql-ready -U ${SQL_USER:-hanzo} -d ${SQL_DB:-hanzo}"]
       interval: 10s
       timeout: 5s
       retries: 5
     restart: unless-stopped
     command: >
       sqld
-      -c config_file=/etc/postgresql/postgresql.conf
+      -c config_file=/etc/hanzo-sql/sql.conf
       -c shared_buffers=256MB
       -c effective_cache_size=768MB
       -c maintenance_work_mem=128MB
@@ -33,27 +33,14 @@ services:
       -c work_mem=16MB
       -c min_wal_size=256MB
       -c max_wal_size=1GB
-      -c max_worker_processes=4
+      -c max_worker_processes=64
       -c max_parallel_workers_per_gather=2
       -c max_parallel_workers=4
-
-  pgadmin:
-    image: dpage/pgadmin4:latest
-    container_name: hanzo-pgadmin
-    ports:
-      - "5050:80"
-    environment:
-      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@hanzo.ai}
-      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-admin}
-    volumes:
-      - pgadmin-data:/var/lib/pgadmin
-    depends_on:
-      - sql
-    restart: unless-stopped
+      -c zap.workers=4
+      -c zap.tx_workers=8
 
 volumes:
   sql-data:
-  pgadmin-data:
 
 networks:
   default:

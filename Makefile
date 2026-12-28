@@ -2,10 +2,10 @@
 
 IMAGE := ghcr.io/hanzoai/sql
 TAG := latest
-PG_MAJOR := 19
+SQL_MAJOR := 19
 
 build:
-	docker build --build-arg PG_MAJOR=$(PG_MAJOR) -t $(IMAGE):$(TAG) .
+	docker build --build-arg SQL_MAJOR=$(SQL_MAJOR) -t $(IMAGE):$(TAG) .
 
 push: build
 	docker push $(IMAGE):$(TAG)
@@ -16,12 +16,13 @@ run:
 		-e SQL_DB=hanzo \
 		-e SQL_USER=hanzo \
 		-p 5432:5432 \
+		-p 9651:9651 \
 		$(IMAGE):$(TAG)
 
 test: run
-	@echo "Waiting for postgres to start..."
+	@echo "Waiting for sqld to start..."
 	@sleep 5
-	@docker exec hanzo-sql psql -U hanzo -d hanzo -c "CREATE EXTENSION IF NOT EXISTS vector; SELECT extversion FROM pg_extension WHERE extname='vector';"
+	@docker exec hanzo-sql sql -U hanzo -d hanzo -c "CREATE EXTENSION IF NOT EXISTS vector; SELECT extversion FROM pg_extension WHERE extname='vector';"
 	@docker stop hanzo-sql && docker rm hanzo-sql
 
 clean:

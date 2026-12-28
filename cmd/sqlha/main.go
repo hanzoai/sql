@@ -290,7 +290,7 @@ type errSQLRow struct{ err error }
 
 func (r errSQLRow) Scan(...any) error { return r.err }
 
-// osProcessController manages local PostgreSQL binaries (sqld/postgres, initdb, pg_basebackup, pg_ctl, pg_rewind).
+// osProcessController manages local Hanzo SQL binaries (sqld, hanzo-sql-init, hanzo-sql-backup, hanzo-sql-ctl, hanzo-sql-rewind).
 type osProcessController struct {
 	cfg    Config
 	logger *slog.Logger
@@ -361,12 +361,12 @@ func (p *osProcessController) Start(ctx context.Context) error {
 		}
 	}
 
-	pgBin := resolvePGBin("sqld", "postgres")
-	cmd := exec.Command(pgBin, "-D", p.cfg.DataDir, "-c", "config_file="+p.cfg.ConfigFile)
+	sqlBin := resolveSQLBin("sqld", "postgres")
+	cmd := exec.Command(sqlBin, "-D", p.cfg.DataDir, "-c", "config_file="+p.cfg.ConfigFile)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start %s: %w", pgBin, err)
+		return fmt.Errorf("start %s: %w", sqlBin, err)
 	}
 
 	done := make(chan struct{})
@@ -386,8 +386,8 @@ func (p *osProcessController) Start(ctx context.Context) error {
 }
 
 func (p *osProcessController) Stop(ctx context.Context) error {
-	pgCtl := resolvePGBin("pg_ctl")
-	stopCmd := exec.CommandContext(ctx, pgCtl, "-D", p.cfg.DataDir, "-m", "fast", "-w", "stop")
+	sqlCtl := resolveSQLBin("hanzo-sql-ctl", "pg_ctl")
+	stopCmd := exec.CommandContext(ctx, sqlCtl, "-D", p.cfg.DataDir, "-m", "fast", "-w", "stop")
 	stopCmd.Stdout = os.Stdout
 	stopCmd.Stderr = os.Stderr
 	_ = stopCmd.Run()
@@ -419,24 +419,24 @@ func (p *osProcessController) Stop(ctx context.Context) error {
 }
 
 func (p *osProcessController) Promote(ctx context.Context) error {
-	pgCtl := resolvePGBin("pg_ctl")
-	cmd := exec.CommandContext(ctx, pgCtl, "-D", p.cfg.DataDir, "-w", "promote")
+	sqlCtl := resolveSQLBin("hanzo-sql-ctl", "pg_ctl")
+	cmd := exec.CommandContext(ctx, sqlCtl, "-D", p.cfg.DataDir, "-w", "promote")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("pg_ctl promote failed: %w: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("hanzo-sql-ctl promote failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
 func (p *osProcessController) Rewind(ctx context.Context, sourceConnInfo string) error {
-	pgRewind := resolvePGBin("pg_rewind")
-	cmd := exec.CommandContext(ctx, pgRewind,
+	sqlRewind := resolveSQLBin("hanzo-sql-rewind", "pg_rewind")
+	cmd := exec.CommandContext(ctx, sqlRewind,
 		"--target-pgdata="+p.cfg.DataDir,
 		"--source-server="+sourceConnInfo,
 	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("pg_rewind failed: %w: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("hanzo-sql-rewind failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -495,7 +495,7 @@ func (p *osProcessController) writeStandbyFiles(primaryConnInfo string) error {
 }
 
 func (p *osProcessController) runInitDB(ctx context.Context) error {
-	initdb := resolvePGBin("initdb")
+	sqlInit := resolveSQLBin("hanzo-sql-init", "initdb")
 	args := []string{
 		"-D", p.cfg.DataDir,
 		"-U", p.cfg.User,
@@ -519,30 +519,30 @@ func (p *osProcessController) runInitDB(ctx context.Context) error {
 		_ = f.Close()
 		args = append(args, "--pwfile="+pwFile)
 	}
-	cmd := exec.CommandContext(ctx, initdb, args...)
+	cmd := exec.CommandContext(ctx, sqlInit, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("initdb failed: %w: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("hanzo-sql-init failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
 func (p *osProcessController) runBaseBackup(ctx context.Context, primaryConnInfo string) error {
-	basebackup := resolvePGBin("pg_basebackup")
-	cmd := exec.CommandContext(ctx, basebackup,
+	sqlBackup := resolveSQLBin("hanzo-sql-backup", "pg_basebackup")
+	cmd := exec.CommandContext(ctx, sqlBackup,
 		"-D", p.cfg.DataDir,
 		"-d", primaryConnInfo,
 		"-Fp", "-Xs", "-P", "-R",
 	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("pg_basebackup failed: %w: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("hanzo-sql-backup failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
 func (p *osProcessController) waitReady(ctx context.Context, done <-chan struct{}) error {
-	pgIsReady := resolvePGBin("pg_isready")
+	sqlReady := resolveSQLBin("hanzo-sql-ready", "pg_isready")
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
@@ -552,7 +552,7 @@ func (p *osProcessController) waitReady(ctx context.Context, done <-chan struct{
 			return errors.New("sqld exited before becoming ready")
 		default:
 		}
-		cmd := exec.CommandContext(ctx, pgIsReady, "-h", p.cfg.SocketDir, "-p", fmt.Sprintf("%d", p.cfg.Port), "-U", p.cfg.User)
+		cmd := exec.CommandContext(ctx, sqlReady, "-h", p.cfg.SocketDir, "-p", fmt.Sprintf("%d", p.cfg.Port), "-U", p.cfg.User)
 		if cmd.Run() == nil {
 			return nil
 		}
@@ -561,7 +561,7 @@ func (p *osProcessController) waitReady(ctx context.Context, done <-chan struct{
 	return errors.New("timed out waiting for sqld to become ready")
 }
 
-func resolvePGBin(names ...string) string {
+func resolveSQLBin(names ...string) string {
 	for _, name := range names {
 		if p, err := exec.LookPath(name); err == nil {
 			return p
