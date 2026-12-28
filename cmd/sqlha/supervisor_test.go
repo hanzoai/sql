@@ -338,6 +338,21 @@ func TestConfigParsingAndDefaults(t *testing.T) {
 	if _, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("expected ErrInvalidConfig for invalid durability, got %v", err)
 	}
+	delete(env, "HANZO_HA_DURABILITY")
+
+	// Kubernetes service-link SQL_PORT="tcp://..." must not override or fail startup.
+	env["SQL_PORT"] = "tcp://10.43.154.159:5432"
+	cfg, err = LoadConfigFromEnv(func(k string) string { return env[k] }, []string{"SQL_NODE_ID=sql-0"})
+	if err != nil {
+		t.Fatalf("expected K8s service-link SQL_PORT to be ignored, got %v", err)
+	}
+	if cfg.Port != defaultSQLPort {
+		t.Fatalf("expected default Port=%d when SQL_PORT is K8s service link, got %d", defaultSQLPort, cfg.Port)
+	}
+	env["SQL_PORT"] = "not-a-port"
+	if _, err := LoadConfigFromEnv(func(k string) string { return env[k] }, []string{"SQL_NODE_ID=sql-0"}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected invalid non-K8s SQL_PORT to fail with ErrInvalidConfig, got %v", err)
+	}
 }
 
 func TestPrimaryAcquireAndFenceEpochAdvance(t *testing.T) {
