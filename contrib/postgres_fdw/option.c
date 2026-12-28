@@ -121,7 +121,7 @@ postgres_fdw_validator(PG_FUNCTION_ARGS)
 			strcmp(def->defname, "parallel_commit") == 0 ||
 			strcmp(def->defname, "parallel_abort") == 0 ||
 			strcmp(def->defname, "keep_connections") == 0 ||
-			strcmp(def->defname, "restore_stats") == 0 ||
+			strcmp(def->defname, "import_stats") == 0 ||
 			strcmp(def->defname, "use_scram_passthrough") == 0)
 		{
 			/* these accept only boolean values */
@@ -238,6 +238,7 @@ InitPgFdwOptions(void)
 	int			num_libpq_opts;
 	PQconninfoOption *libpq_options;
 	PQconninfoOption *lopt;
+	PgFdwOption *options;
 	PgFdwOption *popt;
 
 	/* non-libpq FDW-specific FDW options */
@@ -276,9 +277,9 @@ InitPgFdwOptions(void)
 		/* sampling is available on both server and table */
 		{"analyze_sampling", ForeignServerRelationId, false},
 		{"analyze_sampling", ForeignTableRelationId, false},
-		/* restore_stats is available on both server and table */
-		{"restore_stats", ForeignServerRelationId, false},
-		{"restore_stats", ForeignTableRelationId, false},
+		/* import_stats is available on both server and table */
+		{"import_stats", ForeignServerRelationId, false},
+		{"import_stats", ForeignTableRelationId, false},
 
 		{"use_scram_passthrough", ForeignServerRelationId, false},
 		{"use_scram_passthrough", UserMappingRelationId, false},
@@ -327,12 +328,12 @@ InitPgFdwOptions(void)
 	 * Construct an array which consists of all valid options for
 	 * postgres_fdw, by appending FDW-specific options to libpq options.
 	 */
-	postgres_fdw_options = (PgFdwOption *)
+	options = (PgFdwOption *)
 		MemoryContextAlloc(TopMemoryContext,
 						   sizeof(PgFdwOption) * num_libpq_opts +
 						   sizeof(non_libpq_options));
 
-	popt = postgres_fdw_options;
+	popt = options;
 	for (lopt = libpq_options; lopt->keyword; lopt++)
 	{
 		/* Hide debug options, as well as settings we override internally. */
@@ -369,6 +370,8 @@ InitPgFdwOptions(void)
 
 	/* Append FDW-specific options and dummy terminator. */
 	memcpy(popt, non_libpq_options, sizeof(non_libpq_options));
+
+	postgres_fdw_options = options;
 }
 
 /*

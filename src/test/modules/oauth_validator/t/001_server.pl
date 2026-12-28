@@ -56,8 +56,11 @@ $node->safe_psql('postgres', 'CREATE USER test;');
 $node->safe_psql('postgres', 'CREATE USER testalt;');
 $node->safe_psql('postgres', 'CREATE USER testparam;');
 
+my $exec_backend = $node->safe_psql('postgres', 'SHOW debug_exec_backend');
+
 # Save a background connection for later configuration changes.
 my $bgconn = $node->background_psql('postgres');
+$bgconn->set_query_timer_restart();
 
 my $webserver = OAuth::Server->new();
 $webserver->run();
@@ -133,6 +136,45 @@ is( $contents,
 2|oauth|\{issuer=$issuer/.well-known/oauth-authorization-server/alternate,"scope=openid postgres alt",validator=validator\}
 3|oauth|\{issuer=$issuer/param,"scope=openid postgres",validator=validator\}},
 	"pg_hba_file_rules recreates OAuth HBA settings");
+
+# An all-whitespace library list parses as an empty list.  Reject it without
+# crashing the postmaster during HBA reload.
+$node->append_conf('postgresql.conf', "oauth_validator_libraries = '   '");
+$node->reload;
+$log_start = $node->wait_for_log(
+	qr/parameter "oauth_validator_libraries" must be set for authentication/,
+	$log_start);
+$bgconn->query_safe('SELECT 1');
+
+# The failed reload leaves the old HBA lines in place, but their validator is
+# no longer allowed.
+SKIP:
+{
+	skip "EXEC_BACKEND builds do not use already loaded configuration", 1
+	  if ($exec_backend =~ /on/ || $windows_os);
+	$node->connect_fails(
+		"user=test dbname=postgres oauth_issuer=$issuer oauth_client_id=f02c6361-0635",
+		"validator removed from oauth_validator_libraries is not used",
+		expected_stderr =>
+		  qr/OAuth bearer authentication failed for user "test"/,
+		log_like => [
+			qr/parameter "oauth_validator_libraries" must be set for authentication method "oauth"/
+		]);
+}
+
+# Test that a quoted empty name is rejected
+$node->append_conf('postgresql.conf', "oauth_validator_libraries = 'validator,\"\"'");
+$node->reload;
+$log_start = $node->wait_for_log(
+	qr/invalid list syntax in parameter "oauth_validator_libraries"/,
+	$log_start);
+
+$node->append_conf('postgresql.conf',
+	"oauth_validator_libraries = 'validator'");
+$node->reload;
+$log_start = $node->wait_for_log(
+	qr/parameter "oauth_validator_libraries" changed to "validator"/,
+	$log_start);
 
 {
 	# Make sure PGOAUTHDEBUG=UNSAFE doesn't disable certificate verification.
@@ -510,15 +552,28 @@ like(
 	qr@Visit https://example\.com/ and enter the code: postgresuser@,
 	"call count: stderr matches");
 
-my $count_pattern = qr/\[libpq\] total number of polls: (\d+)/;
-if (like($stderr, $count_pattern, "call count: count is printed"))
+SKIP:
 {
-	# For reference, a typical flow with two retries might take between 5-15
-	# calls to the client implementation. And while this will probably continue
-	# to change across OSes and Curl updates, we're likely in trouble if we see
-	# hundreds or thousands of calls.
-	$stderr =~ $count_pattern;
-	cmp_ok($1, '<', 100, "call count is reasonably small");
+	# Curl 8.20.0 regressed this test case:
+	#
+	#     https://github.com/curl/curl/issues/21547
+	#
+	skip 'call-count test is known to fail with libcurl 8.20.0', 2
+	  if $stderr =~ m/\Qinitialized libcurl 8.20.0\E/;
+
+	my $count_pattern = qr/\[libpq\] total number of polls: (\d+)/;
+	if (like($stderr, $count_pattern, "call count: count is printed"))
+	{
+		# For reference, a typical flow with two retries might take between 5-15
+		# calls to the client implementation. And while this will probably
+		# continue to change across OSes and Curl updates, we're likely in
+		# trouble if we see hundreds or thousands of calls.
+		$stderr =~ $count_pattern;
+		unless (cmp_ok($1, '<', 100, "call count is reasonably small"))
+		{
+			diag "full stderr:\n$stderr";
+		}
+	}
 }
 
 # Stress test: make sure our builtin flow operates correctly even if the client

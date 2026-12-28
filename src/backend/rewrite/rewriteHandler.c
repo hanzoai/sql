@@ -36,7 +36,6 @@
 #include "parser/parse_relation.h"
 #include "parser/parsetree.h"
 #include "rewrite/rewriteDefine.h"
-#include "rewrite/rewriteGraphTable.h"
 #include "rewrite/rewriteHandler.h"
 #include "rewrite/rewriteManip.h"
 #include "rewrite/rewriteSearchCycle.h"
@@ -173,7 +172,6 @@ AcquireRewriteLocks(Query *parsetree,
 		switch (rte->rtekind)
 		{
 			case RTE_RELATION:
-			case RTE_GRAPH_TABLE:
 
 				/*
 				 * Grab the appropriate lock type for the relation, and do not
@@ -2081,16 +2079,6 @@ fireRIRrules(Query *parsetree, List *activeRIRs)
 		rte = rt_fetch(rt_index, parsetree->rtable);
 
 		/*
-		 * Convert GRAPH_TABLE clause into a subquery using relational
-		 * operators.  (This will change the rtekind to subquery, so it must
-		 * be done before the subquery handling below.)
-		 */
-		if (rte->rtekind == RTE_GRAPH_TABLE)
-		{
-			parsetree = rewriteGraphTable(parsetree, rt_index);
-		}
-
-		/*
 		 * A subquery RTE can't have associated rules, so there's nothing to
 		 * do to this level of the query, but we must recurse into the
 		 * subquery to expand any rule references in it.
@@ -3482,53 +3470,6 @@ rewriteTargetView(Query *parsetree, Relation view)
 	}
 
 	/*
-	 * Similarly, make sure the FOR PORTION OF column is updateable. This is
-	 * not included in the columns tested above, and we have to test it even
-	 * for DELETEs.
-	 */
-	if (parsetree->forPortionOf)
-	{
-		AttrNumber	rangeAttno;
-		Bitmapset  *fpo_cols;
-		char	   *non_updatable_col;
-		const char *fpo_update_detail;
-
-		rangeAttno = parsetree->forPortionOf->rangeVar->varattno;
-		fpo_cols = bms_make_singleton(rangeAttno - FirstLowInvalidHeapAttributeNumber);
-
-		fpo_update_detail = view_cols_are_auto_updatable(viewquery,
-														 fpo_cols,
-														 NULL,
-														 &non_updatable_col);
-		if (fpo_update_detail)
-		{
-			switch (parsetree->commandType)
-			{
-				case CMD_UPDATE:
-					ereport(ERROR,
-							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							 errmsg("cannot update column \"%s\" of view \"%s\"",
-									non_updatable_col,
-									RelationGetRelationName(view)),
-							 errdetail_internal("%s", _(fpo_update_detail))));
-					break;
-				case CMD_DELETE:
-					ereport(ERROR,
-							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							 errmsg("cannot delete from view \"%s\" using FOR PORTION OF \"%s\"",
-									RelationGetRelationName(view),
-									non_updatable_col),
-							 errdetail_internal("%s", _(fpo_update_detail))));
-					break;
-				default:
-					elog(ERROR, "unrecognized CmdType: %d",
-						 (int) parsetree->commandType);
-					break;
-			}
-		}
-	}
-
-	/*
 	 * For MERGE, there must not be any INSTEAD OF triggers on an otherwise
 	 * updatable view.  The caller already checked that there isn't a full set
 	 * of INSTEAD OF triggers, so this is to guard against having a partial
@@ -3869,30 +3810,6 @@ rewriteTargetView(Query *parsetree, Relation view)
 									  &parsetree->hasSubLinks);
 	}
 
-	if (parsetree->forPortionOf && parsetree->commandType == CMD_UPDATE)
-	{
-		/*
-		 * Like the INSERT/UPDATE code above, update the resnos in the
-		 * auxiliary UPDATE targetlist to refer to columns of the base
-		 * relation.
-		 */
-		foreach(lc, parsetree->forPortionOf->rangeTargetList)
-		{
-			TargetEntry *tle = (TargetEntry *) lfirst(lc);
-			TargetEntry *view_tle;
-
-			if (tle->resjunk)
-				continue;
-
-			view_tle = get_tle_by_resno(view_targetlist, tle->resno);
-			if (view_tle != NULL && !view_tle->resjunk && IsA(view_tle->expr, Var))
-				tle->resno = ((Var *) view_tle->expr)->varattno;
-			else
-				elog(ERROR, "attribute number %d not found in view targetlist",
-					 tle->resno);
-		}
-	}
-
 	/*
 	 * For UPDATE/DELETE/MERGE, pull up any WHERE quals from the view.  We
 	 * know that any Vars in the quals must reference the one base relation,
@@ -3952,12 +3869,20 @@ rewriteTargetView(Query *parsetree, Relation view)
 	 * For INSERT/UPDATE (or MERGE containing INSERT/UPDATE), if the view has
 	 * the WITH CHECK OPTION, or any parent view specified WITH CASCADED CHECK
 	 * OPTION, add the quals from the view to the query's withCheckOptions
-	 * list.
+	 * list.  For INSERT ... ON CONFLICT DO SELECT/UPDATE, add them to the
+	 * list as a check on the existing row as well, whether or not the view
+	 * has a check option.  (Using a WithCheckOption for a view that has none
+	 * is a bit unorthodox, but it's a good fit for ON CONFLICT.  Unlike with
+	 * a plain UPDATE, we need to throw an error when there's a conflicting
+	 * row that doesn't belong in the target view.)
 	 */
 	if (insert_or_update)
 	{
 		bool		has_wco = RelationHasCheckOption(view);
 		bool		cascaded = RelationHasCascadedCheckOption(view);
+		bool		do_conflict_check = parsetree->onConflict &&
+			(parsetree->onConflict->action == ONCONFLICT_UPDATE ||
+			 parsetree->onConflict->action == ONCONFLICT_SELECT);
 
 		/*
 		 * If the parent view has a cascaded check option, treat this view as
@@ -3980,32 +3905,23 @@ rewriteTargetView(Query *parsetree, Relation view)
 		}
 
 		/*
-		 * Add the new WithCheckOption to the start of the list, so that
+		 * New WithCheckOptions are added to the start of the list, so that
 		 * checks on inner views are run before checks on outer views, as
-		 * required by the SQL standard.
+		 * required by the SQL standard.  When there is an ON CONFLICT check,
+		 * it is prepended first, so that any real check option ends up at the
+		 * head of the list, where the parent-cascade check above expects it.
 		 *
-		 * If the new check is CASCADED, we need to add it even if this view
-		 * has no quals, since there may be quals on child views.  A LOCAL
-		 * check can be omitted if this view has no quals.
+		 * Nothing is added when this view has no quals, except for a CASCADED
+		 * check option, which is needed even then, since there may be quals
+		 * on child views.
 		 */
-		if (has_wco && (cascaded || viewquery->jointree->quals != NULL))
+		if ((has_wco || do_conflict_check) &&
+			(cascaded || viewquery->jointree->quals != NULL))
 		{
-			WithCheckOption *wco;
-
-			wco = makeNode(WithCheckOption);
-			wco->kind = WCO_VIEW_CHECK;
-			wco->relname = pstrdup(RelationGetRelationName(view));
-			wco->polname = NULL;
-			wco->qual = NULL;
-			wco->cascaded = cascaded;
-
-			parsetree->withCheckOptions = lcons(wco,
-												parsetree->withCheckOptions);
-
 			if (viewquery->jointree->quals != NULL)
 			{
-				wco->qual = (Node *) viewquery->jointree->quals;
-				ChangeVarNodes(wco->qual, base_rt_index, new_rt_index, 0);
+				ChangeVarNodes(viewquery->jointree->quals,
+							   base_rt_index, new_rt_index, 0);
 
 				/*
 				 * For INSERT, make sure that the query is marked correctly if
@@ -4015,7 +3931,42 @@ rewriteTargetView(Query *parsetree, Relation view)
 				 */
 				if (!parsetree->hasSubLinks &&
 					parsetree->commandType == CMD_INSERT)
-					parsetree->hasSubLinks = checkExprHasSubLink(wco->qual);
+					parsetree->hasSubLinks =
+						checkExprHasSubLink(viewquery->jointree->quals);
+			}
+
+			/*
+			 * For INSERT ... ON CONFLICT DO SELECT/UPDATE, the conflict
+			 * action acts on an existing row, which must be visible through
+			 * the view
+			 */
+			if (do_conflict_check && viewquery->jointree->quals != NULL)
+			{
+				WithCheckOption *wco = makeNode(WithCheckOption);
+
+				wco->kind = WCO_VIEW_CONFLICT_CHECK;
+				wco->relname = pstrdup(RelationGetRelationName(view));
+				wco->polname = NULL;
+				/* Copy; WCO_VIEW_CHECK entry below owns the original quals */
+				wco->qual = copyObject(viewquery->jointree->quals);
+				wco->cascaded = false;
+
+				parsetree->withCheckOptions = lcons(wco,
+													parsetree->withCheckOptions);
+			}
+
+			if (has_wco)
+			{
+				WithCheckOption *wco = makeNode(WithCheckOption);
+
+				wco->kind = WCO_VIEW_CHECK;
+				wco->relname = pstrdup(RelationGetRelationName(view));
+				wco->polname = NULL;
+				wco->qual = viewquery->jointree->quals;
+				wco->cascaded = cascaded;
+
+				parsetree->withCheckOptions = lcons(wco,
+													parsetree->withCheckOptions);
 			}
 		}
 	}
@@ -4249,37 +4200,6 @@ RewriteQuery(Query *parsetree, List *rewrite_events, int orig_rt_length,
 		else if (event == CMD_UPDATE)
 		{
 			Assert(parsetree->override == OVERRIDING_NOT_SET);
-
-			if (parsetree->forPortionOf)
-			{
-				/*
-				 * Don't add FOR PORTION OF details until we're done rewriting
-				 * a view update, so that we don't add the same qual and TLE
-				 * on the recursion.
-				 *
-				 * Views don't need to do anything special here to remap Vars;
-				 * that is handled by the tree walker.
-				 */
-				if (rt_entry_relation->rd_rel->relkind != RELKIND_VIEW)
-				{
-					ListCell   *tl;
-
-					/*
-					 * Add qual: UPDATE FOR PORTION OF should be limited to
-					 * rows that overlap the target range.
-					 */
-					AddQual(parsetree, parsetree->forPortionOf->overlapsExpr);
-
-					/* Update FOR PORTION OF column(s) automatically. */
-					foreach(tl, parsetree->forPortionOf->rangeTargetList)
-					{
-						TargetEntry *tle = (TargetEntry *) lfirst(tl);
-
-						parsetree->targetList = lappend(parsetree->targetList, tle);
-					}
-				}
-			}
-
 			parsetree->targetList =
 				rewriteTargetListIU(parsetree->targetList,
 									parsetree->commandType,
@@ -4325,25 +4245,7 @@ RewriteQuery(Query *parsetree, List *rewrite_events, int orig_rt_length,
 		}
 		else if (event == CMD_DELETE)
 		{
-			if (parsetree->forPortionOf)
-			{
-				/*
-				 * Don't add FOR PORTION OF details until we're done rewriting
-				 * a view delete, so that we don't add the same qual on the
-				 * recursion.
-				 *
-				 * Views don't need to do anything special here to remap Vars;
-				 * that is handled by the tree walker.
-				 */
-				if (rt_entry_relation->rd_rel->relkind != RELKIND_VIEW)
-				{
-					/*
-					 * Add qual: DELETE FOR PORTION OF should be limited to
-					 * rows that overlap the target range.
-					 */
-					AddQual(parsetree, parsetree->forPortionOf->overlapsExpr);
-				}
-			}
+			/* Nothing to do here */
 		}
 		else
 			elog(ERROR, "unrecognized commandType: %d", (int) event);

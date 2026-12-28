@@ -73,6 +73,7 @@
 #include "utils/formatting.h"
 #include "utils/json.h"
 #include "utils/jsonpath.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/timestamp.h"
 
@@ -1489,14 +1490,10 @@ executeItemOptUnwrapTarget(JsonPathExecContext *cxt, JsonPathItem *jsp,
 				if (jsp->type == jpiDecimal && jsp->content.args.left)
 				{
 					Datum		numdatum;
-					Datum		dtypmod;
+					int32		dtypmod;
 					int32		precision;
 					int32		scale = 0;
 					bool		noerr;
-					ArrayType  *arrtypmod;
-					Datum		datums[2];
-					char		pstr[12];	/* sign, 10 digits and '\0' */
-					char		sstr[12];	/* sign, 10 digits and '\0' */
 					ErrorSaveContext escontext = {T_ErrorSaveContext};
 
 					jspGetLeftArg(jsp, &elem);
@@ -1526,23 +1523,16 @@ executeItemOptUnwrapTarget(JsonPathExecContext *cxt, JsonPathItem *jsp,
 														 jspOperationName(jsp->type)))));
 					}
 
-					/*
-					 * numerictypmodin() takes the precision and scale in the
-					 * form of CString arrays.
-					 */
-					pg_ltoa(precision, pstr);
-					datums[0] = CStringGetDatum(pstr);
-					pg_ltoa(scale, sstr);
-					datums[1] = CStringGetDatum(sstr);
-					arrtypmod = construct_array_builtin(datums, 2, CSTRINGOID);
-
-					dtypmod = DirectFunctionCall1(numerictypmodin,
-												  PointerGetDatum(arrtypmod));
+					/* Pack the precision and scale into a numeric typmod */
+					dtypmod = make_numeric_typmod_safe(precision, scale,
+													   jspThrowErrors(cxt) ? NULL : (Node *) &escontext);
+					if (escontext.error_occurred)
+						return jperError;
 
 					/* Convert numstr to Numeric with typmod */
 					Assert(numstr != NULL);
 					noerr = DirectInputFunctionCallSafe(numeric_in, numstr,
-														InvalidOid, DatumGetInt32(dtypmod),
+														InvalidOid, dtypmod,
 														(Node *) &escontext,
 														&numdatum);
 
@@ -1553,7 +1543,6 @@ executeItemOptUnwrapTarget(JsonPathExecContext *cxt, JsonPathItem *jsp,
 													 numstr, jspOperationName(jsp->type), "numeric"))));
 
 					num = DatumGetNumeric(numdatum);
-					pfree(arrtypmod);
 				}
 
 				jbv.type = jbvNumeric;
@@ -3351,10 +3340,28 @@ JsonItemFromDatum(Datum val, Oid typid, int32 typmod, JsonbValue *res)
 			break;
 		case TEXTOID:
 		case VARCHAROID:
-			res->type = jbvString;
-			res->val.string.val = VARDATA_ANY(DatumGetPointer(val));
-			res->val.string.len = VARSIZE_ANY_EXHDR(DatumGetPointer(val));
-			break;
+		case BPCHAROID:
+			{
+				/*
+				 * Note that bpchar values keep their padding, as in
+				 * to_jsonb()
+				 */
+				text	   *txt = DatumGetTextPP(val);
+
+				res->type = jbvString;
+				res->val.string.val = VARDATA_ANY(txt);
+				res->val.string.len = VARSIZE_ANY_EXHDR(txt);
+				break;
+			}
+		case NAMEOID:
+			{
+				char	   *str = NameStr(*DatumGetName(val));
+
+				res->type = jbvString;
+				res->val.string.val = str;
+				res->val.string.len = strlen(str);
+				break;
+			}
 		case DATEOID:
 		case TIMEOID:
 		case TIMETZOID:
@@ -3396,10 +3403,38 @@ JsonItemFromDatum(Datum val, Oid typid, int32 typmod, JsonbValue *res)
 				break;
 			}
 		default:
-			ereport(ERROR,
-					errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-					errmsg("could not convert value of type %s to jsonpath",
-						   format_type_be(typid)));
+			{
+				char		typcategory;
+				bool		typispreferred;
+
+				/*
+				 * transformJsonValueExpr() passes values of any type of the
+				 * string category as they are, so handle those not covered
+				 * above (such as extension types) using their output
+				 * function, as to_jsonb() does.
+				 */
+				get_type_category_preferred(typid, &typcategory,
+											&typispreferred);
+				if (typcategory == TYPCATEGORY_STRING)
+				{
+					Oid			typoutput;
+					bool		typisvarlena;
+					char	   *str;
+
+					getTypeOutputInfo(typid, &typoutput, &typisvarlena);
+					str = OidOutputFunctionCall(typoutput, val);
+
+					res->type = jbvString;
+					res->val.string.val = str;
+					res->val.string.len = strlen(str);
+					break;
+				}
+
+				ereport(ERROR,
+						errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("could not convert value of type %s to jsonpath",
+							   format_type_be(typid)));
+			}
 	}
 }
 

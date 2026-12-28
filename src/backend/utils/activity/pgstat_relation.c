@@ -134,7 +134,7 @@ pgstat_assoc_relation(Relation rel)
 	Assert(rel->pgstat_enabled);
 	Assert(rel->pgstat_info == NULL);
 
-	/* Else find or make the PgStat_TableStatus entry, and update link */
+	/* find or make the PgStat_TableStatus entry, and update link */
 	rel->pgstat_info = pgstat_prep_relation_pending(RelationGetRelid(rel),
 													rel->rd_rel->relisshared);
 
@@ -206,6 +206,7 @@ pgstat_drop_relation(Relation rel)
 
 /*
  * Report that the table was just vacuumed and flush IO statistics.
+ * livetuples is -1 if VACUUM could not produce a new estimate.
  */
 void
 pgstat_report_vacuum(Relation rel, PgStat_Counter livetuples,
@@ -232,7 +233,10 @@ pgstat_report_vacuum(Relation rel, PgStat_Counter livetuples,
 	shtabentry = (PgStatShared_Relation *) entry_ref->shared_stats;
 	tabentry = &shtabentry->stats;
 
-	tabentry->live_tuples = livetuples;
+	Assert(livetuples >= -1);
+
+	if (livetuples >= 0)
+		tabentry->live_tuples = livetuples;
 	tabentry->dead_tuples = deadtuples;
 
 	/*

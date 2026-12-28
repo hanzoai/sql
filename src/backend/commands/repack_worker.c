@@ -21,14 +21,16 @@
 #include "access/xlogwait.h"
 #include "commands/repack.h"
 #include "commands/repack_internal.h"
+#include "libpq/libpq.h"
 #include "libpq/pqmq.h"
 #include "replication/snapbuild.h"
 #include "storage/ipc.h"
 #include "storage/proc.h"
 #include "tcop/tcopprot.h"
+#include "utils/guc.h"
 #include "utils/memutils.h"
 
-#define REPL_PLUGIN_NAME   "pgrepack"
+#define PGREPACK_PLUGIN   "pgrepack"
 
 static void RepackWorkerShutdown(int code, Datum arg);
 static LogicalDecodingContext *repack_setup_logical_decoding(Oid relid);
@@ -43,9 +45,6 @@ static bool am_repack_worker = false;
 
 /* The WAL segment being decoded. */
 static XLogSegNo repack_current_segment = 0;
-
-/* Our DSM segment, for shutting down */
-static dsm_segment *worker_dsm_segment = NULL;
 
 /*
  * Keep track of the table we're processing, to skip logical decoding of data
@@ -66,6 +65,7 @@ RepackWorkerMain(Datum main_arg)
 	LogicalDecodingContext *decoding_ctx;
 	SharedFileSet *sfs;
 	Snapshot	snapshot;
+	char		buf[32];
 
 	am_repack_worker = true;
 
@@ -76,18 +76,18 @@ RepackWorkerMain(Datum main_arg)
 		ereport(ERROR,
 				errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				errmsg("could not map dynamic shared memory segment"));
-	worker_dsm_segment = seg;
 
 	shared = (DecodingWorkerShared *) dsm_segment_address(seg);
 
-	/* Arrange to signal the leader if we exit. */
-	before_shmem_exit(RepackWorkerShutdown, PointerGetDatum(shared));
+	/* Arrange to signal the steering process if we exit. */
+	before_shmem_exit(RepackWorkerShutdown, PointerGetDatum(seg));
 
 	/*
 	 * Join locking group - see the comments around the call of
 	 * start_repack_decoding_worker().
 	 */
-	if (!BecomeLockGroupMember(shared->backend_proc, shared->backend_pid))
+	if (!BecomeLockGroupMember(GetPGProcByNumber(shared->backend_proc_number),
+							   shared->backend_pid))
 		return;					/* The leader is not running anymore. */
 
 	/*
@@ -101,9 +101,23 @@ RepackWorkerMain(Datum main_arg)
 	pq_set_parallel_leader(shared->backend_pid,
 						   shared->backend_proc_number);
 
-	/* Connect to the database. LOGIN is not required. */
+	/*
+	 * Connect to the database, skipping the connection authorization checks
+	 * as parallel workers do.  Note that we run as the owner of the table
+	 * being repacked, who need not be able to log in or connect; the leader
+	 * checked the invoking user's privileges before starting us.
+	 */
 	BackgroundWorkerInitializeConnectionByOid(shared->dbid, shared->roleid,
+											  BGWORKER_BYPASS_ALLOWCONN |
 											  BGWORKER_BYPASS_ROLELOGINCHECK);
+
+	/* Adopt the steering backend's relevant settings. */
+	snprintf(buf, sizeof(buf), "%d", shared->lock_timeout);
+	SetConfigOption("lock_timeout", buf, PGC_SUSET, PGC_S_OVERRIDE);
+	snprintf(buf, sizeof(buf), "%d", shared->transaction_timeout);
+	SetConfigOption("transaction_timeout", buf, PGC_SUSET, PGC_S_OVERRIDE);
+	snprintf(buf, sizeof(buf), "%d", shared->temp_file_limit);
+	SetConfigOption("temp_file_limit", buf, PGC_SUSET, PGC_S_OVERRIDE);
 
 	/*
 	 * Transaction is needed to open relation, and it also provides us with a
@@ -155,27 +169,43 @@ RepackWorkerMain(Datum main_arg)
 
 		if (stop)
 			break;
-
 	}
 
-	/* Cleanup. */
+	/* Clean up and report termination to our steering process */
 	repack_cleanup_logical_decoding(decoding_ctx);
 	CommitTransactionCommand();
+	pq_putmessage(PqRepackMsg_Terminate, NULL, 0);
 }
 
 /*
- * See ParallelWorkerShutdown for details.
+ * Make sure the repack steering process tries to read from our error queue one
+ * more time.  This guards against the case where we exit uncleanly without
+ * sending an ErrorResponse to the leader, for example because some code calls
+ * proc_exit directly.
  */
 static void
 RepackWorkerShutdown(int code, Datum arg)
 {
-	DecodingWorkerShared *shared = (DecodingWorkerShared *) DatumGetPointer(arg);
+	dsm_segment *seg;
+	DecodingWorkerShared *shared;
+	pid_t		pid;
+	ProcNumber	procno;
 
-	SendProcSignal(shared->backend_pid,
-				   PROCSIG_REPACK_MESSAGE,
-				   shared->backend_proc_number);
+	seg = (dsm_segment *) DatumGetPointer(arg);
+	shared = (DecodingWorkerShared *) dsm_segment_address(seg);
+	pid = shared->backend_pid;
+	procno = shared->backend_proc_number;
 
-	dsm_detach(worker_dsm_segment);
+	/*
+	 * Detach from the shared memory segment before we signal the backend.
+	 * Detaching also detaches the error message queue, and the backend learns
+	 * that we are gone by reading that queue when it handles our signal. If
+	 * we signaled first, the backend could read the queue while it still
+	 * looks attached, and nothing would make it read again.
+	 */
+	dsm_detach(seg);
+
+	SendProcSignal(pid, PROCSIG_REPACK_MESSAGE, procno);
 }
 
 bool
@@ -197,7 +227,7 @@ repack_setup_logical_decoding(Oid relid)
 	Relation	rel;
 	Oid			toastrelid;
 	LogicalDecodingContext *ctx;
-	NameData	slotname;
+	char		slotname[NAMEDATALEN];
 	RepackDecodingState *dstate;
 	MemoryContext oldcxt;
 
@@ -207,43 +237,29 @@ repack_setup_logical_decoding(Oid relid)
 	 */
 	Assert(!TransactionIdIsValid(GetTopTransactionIdIfAny()));
 
-	/*
-	 * Make sure we can use logical decoding.
-	 */
+	/* Make sure we can use logical decoding */
 	CheckLogicalDecodingRequirements(true);
 
 	/*
-	 * A single backend should not execute multiple REPACK commands at a time,
-	 * so use PID to make the slot unique.
+	 * Create the replication slot we'll use, and enable logical decoding in
+	 * case it isn't already on.
 	 *
-	 * RS_TEMPORARY so that the slot gets cleaned up on ERROR.
+	 * Make the slot RS_TEMPORARY so that it's removed on ERROR.  A backend
+	 * cannot execute multiple REPACK commands at a time, so the PID is enough
+	 * to make the slot name unique.
 	 */
-	snprintf(NameStr(slotname), NAMEDATALEN, "repack_%d", MyProcPid);
-	ReplicationSlotCreate(NameStr(slotname), true, RS_TEMPORARY, false, true,
+	snprintf(slotname, NAMEDATALEN, "pg_repack_%d", MyProcPid);
+	ReplicationSlotCreate(slotname, true, RS_TEMPORARY, false, true,
 						  false, false);
-
 	EnsureLogicalDecodingEnabled();
 
 	/*
-	 * Neither prepare_write nor do_write callback nor update_progress is
-	 * useful for us.
+	 * Set up repacked_rel_locator and repacked_rel_toast_locator, which we
+	 * use to skip decoding of unrelated relations.  The steering backend
+	 * already holds ShareUpdateExclusiveLock on both these tables, so we
+	 * don't need any locks here, other than to avoid relation_open()'s
+	 * assertion that we hold one.
 	 */
-	ctx = CreateInitDecodingContext(REPL_PLUGIN_NAME,
-									NIL,
-									true,
-									true,
-									InvalidXLogRecPtr,
-									XL_ROUTINE(.page_read = read_local_xlog_page,
-											   .segment_open = wal_segment_open,
-											   .segment_close = wal_segment_close),
-									NULL, NULL, NULL);
-
-	/*
-	 * We don't have control on setting fast_forward, so at least check it.
-	 */
-	Assert(!ctx->fast_forward);
-
-	/* Avoid logical decoding of other relations. */
 	rel = table_open(relid, AccessShareLock);
 	repacked_rel_locator = rel->rd_locator;
 	toastrelid = rel->rd_rel->reltoastrelid;
@@ -258,15 +274,35 @@ repack_setup_logical_decoding(Oid relid)
 	}
 	table_close(rel, AccessShareLock);
 
+	/*
+	 * Set up our logical decoding context.  We initially use the blocking
+	 * read_local_xlog_page until we find the start point, and switch to the
+	 * non-blocking interface afterwards.
+	 */
+	ctx = CreateInitDecodingContext(PGREPACK_PLUGIN,
+									NIL,
+									true,
+									true,
+									InvalidXLogRecPtr,
+									XL_ROUTINE(.page_read = read_local_xlog_page,
+											   .segment_open = wal_segment_open,
+											   .segment_close = wal_segment_close),
+									NULL, NULL, NULL);
+
+	/* Complete setup of output_writer_private */
+	dstate = (RepackDecodingState *) ctx->output_writer_private;
+	dstate->relid = relid;
+	dstate->worker_cxt = CurrentMemoryContext;
+	dstate->worker_resowner = CurrentResourceOwner;
+
+	/* We don't have control on fast_forward, but verify it's sane */
+	Assert(!ctx->fast_forward);
+
+	/* Find our decoding starting point. */
 	DecodingContextFindStartpoint(ctx);
 
-	/*
-	 * decode_concurrent_changes() needs non-blocking callback.
-	 */
+	/* From this point on, we need non-blocking WAL reads */
 	ctx->reader->routine.page_read = read_local_xlog_page_no_wait;
-
-	/* Some WAL records should have been read. */
-	Assert(XLogRecPtrIsValid(ctx->reader->EndRecPtr));
 
 	/*
 	 * Initialize repack_current_segment so that we can notice WAL segment
@@ -275,35 +311,14 @@ repack_setup_logical_decoding(Oid relid)
 	XLByteToSeg(ctx->reader->EndRecPtr, repack_current_segment,
 				wal_segment_size);
 
-	/* Our private state belongs to the decoding context. */
+	/*
+	 * Set up our reader private state to let the page-read callback notify
+	 * when end-of-WAL has been reached.  This lives in the same context as
+	 * the logical decoding itself.
+	 */
 	oldcxt = MemoryContextSwitchTo(ctx->context);
-
-	/*
-	 * read_local_xlog_page_no_wait() needs to be able to indicate the end of
-	 * WAL.
-	 */
 	ctx->reader->private_data = palloc0_object(ReadLocalXLogPageNoWaitPrivate);
-	dstate = palloc0_object(RepackDecodingState);
 	MemoryContextSwitchTo(oldcxt);
-
-#ifdef	USE_ASSERT_CHECKING
-	dstate->relid = relid;
-#endif
-
-	dstate->change_cxt = AllocSetContextCreate(ctx->context,
-											   "REPACK - change",
-											   ALLOCSET_DEFAULT_SIZES);
-
-	/* The file will be set as soon as we have it opened. */
-	dstate->file = NULL;
-
-	/*
-	 * Memory context and resource owner for long-lived resources.
-	 */
-	dstate->worker_cxt = CurrentMemoryContext;
-	dstate->worker_resowner = CurrentResourceOwner;
-
-	ctx->output_writer_private = dstate;
 
 	return ctx;
 }
@@ -415,8 +430,8 @@ decode_concurrent_changes(LogicalDecodingContext *ctx,
 			{
 				LogicalIncreaseRestartDecodingForSlot(end_lsn, end_lsn);
 				LogicalConfirmReceivedLocation(end_lsn);
-				elog(DEBUG1, "REPACK: confirmed receive location %X/%X",
-					 (uint32) (end_lsn >> 32), (uint32) end_lsn);
+				elog(DEBUG1, "REPACK: confirmed receive location %X/%08X",
+					 LSN_FORMAT_ARGS(end_lsn));
 				repack_current_segment = segno_new;
 			}
 		}
@@ -465,7 +480,7 @@ decode_concurrent_changes(LogicalDecodingContext *ctx,
 
 		if (record == NULL)
 		{
-			int64		timeout = 0;
+			int			timeout = 0;
 			WaitLSNResult res;
 
 			/*
@@ -484,7 +499,7 @@ decode_concurrent_changes(LogicalDecodingContext *ctx,
 			 * should already have been flushed to disk.
 			 */
 			if (!XLogRecPtrIsValid(lsn_upto))
-				timeout = 100L;
+				timeout = 100;
 			res = WaitForLSN(WAIT_LSN_TYPE_PRIMARY_FLUSH,
 							 ctx->reader->EndRecPtr + 1,
 							 timeout);

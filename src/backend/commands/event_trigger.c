@@ -1800,6 +1800,15 @@ EventTriggerAlterTableRelid(Oid objectId)
 		currentEventTriggerState->commandCollectionInhibited)
 		return;
 
+	/*
+	 * TimescaleDB unfortunately calls AlterTableInternal() while some other
+	 * DDL command is being collected, i.e. without
+	 * EventTriggerAlterTableStart() having been called. Ignore such calls
+	 * instead of dereferencing a NULL pointer.
+	 */
+	if (currentEventTriggerState->currentCommand == NULL)
+		return;
+
 	currentEventTriggerState->currentCommand->d.alterTable.objectId = objectId;
 }
 
@@ -1822,8 +1831,11 @@ EventTriggerCollectAlterTableSubcmd(const Node *subcmd, ObjectAddress address)
 		currentEventTriggerState->commandCollectionInhibited)
 		return;
 
+	/* see EventTriggerAlterTableRelid() */
+	if (currentEventTriggerState->currentCommand == NULL)
+		return;
+
 	Assert(IsA(subcmd, AlterTableCmd));
-	Assert(currentEventTriggerState->currentCommand != NULL);
 	Assert(OidIsValid(currentEventTriggerState->currentCommand->d.alterTable.objectId));
 
 	oldcxt = MemoryContextSwitchTo(currentEventTriggerState->cxt);
@@ -2315,8 +2327,8 @@ stringify_grant_objtype(ObjectType objtype)
 		case OBJECT_OPERATOR:
 		case OBJECT_OPFAMILY:
 		case OBJECT_POLICY:
-		case OBJECT_PROPGRAPH:
 		case OBJECT_PUBLICATION:
+		case OBJECT_PUBLICATION_EXCLUDED_REL:
 		case OBJECT_PUBLICATION_NAMESPACE:
 		case OBJECT_PUBLICATION_REL:
 		case OBJECT_ROLE:
@@ -2400,8 +2412,8 @@ stringify_adefprivs_objtype(ObjectType objtype)
 		case OBJECT_OPFAMILY:
 		case OBJECT_PARAMETER_ACL:
 		case OBJECT_POLICY:
-		case OBJECT_PROPGRAPH:
 		case OBJECT_PUBLICATION:
+		case OBJECT_PUBLICATION_EXCLUDED_REL:
 		case OBJECT_PUBLICATION_NAMESPACE:
 		case OBJECT_PUBLICATION_REL:
 		case OBJECT_ROLE:

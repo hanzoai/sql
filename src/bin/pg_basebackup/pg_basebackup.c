@@ -1082,8 +1082,8 @@ CreateBackupStreamer(char *archive_name, char *spclocation,
 	inject_manifest = (format == 't' && strcmp(basedir, "-") == 0 && manifest);
 
 	/* Check whether it is a tar archive and its compression type */
-	is_tar = parse_tar_compress_algorithm(archive_name,
-										  &compressed_tar_algorithm);
+	is_tar = (parse_tar_compress_algorithm(archive_name,
+										   &compressed_tar_algorithm) > 0);
 
 	/* Is this any kind of compressed tar? */
 	is_compressed_tar = (is_tar &&
@@ -1403,8 +1403,8 @@ ReceiveArchiveStreamChunk(size_t r, char *copybuf, void *callback_data)
 				if (state->manifest_buffer != NULL)
 				{
 					/* Manifest data, buffer in memory. */
-					appendPQExpBuffer(state->manifest_buffer, copybuf + 1,
-									  r - 1);
+					appendBinaryPQExpBuffer(state->manifest_buffer, copybuf + 1,
+											r - 1);
 				}
 				else if (state->manifest_file != NULL)
 				{
@@ -1734,7 +1734,7 @@ ReceiveBackupManifestInMemoryChunk(size_t r, char *copybuf,
 {
 	PQExpBuffer buf = callback_data;
 
-	appendPQExpBuffer(buf, copybuf, r);
+	appendBinaryPQExpBuffer(buf, copybuf, r);
 }
 
 static void

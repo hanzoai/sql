@@ -19,7 +19,6 @@
 #include "pgstat.h"
 #include "port/atomics.h"
 #include "postmaster/bgworker_internals.h"
-#include "postmaster/datachecksum_state.h"
 #include "postmaster/postmaster.h"
 #include "replication/logicallauncher.h"
 #include "replication/logicalworker.h"
@@ -158,14 +157,6 @@ static const struct
 	{
 		.fn_name = "TableSyncWorkerMain",
 		.fn_addr = TableSyncWorkerMain
-	},
-	{
-		.fn_name = "DataChecksumsWorkerLauncherMain",
-		.fn_addr = DataChecksumsWorkerLauncherMain
-	},
-	{
-		.fn_name = "DataChecksumsWorkerMain",
-		.fn_addr = DataChecksumsWorkerMain
 	}
 };
 
@@ -1421,17 +1412,21 @@ GetBackgroundWorkerTypeByPid(pid_t pid)
 
 /*
  * Terminate all background workers connected to the given database, if the
- * workers can be interrupted.
+ * workers can be interrupted.  The workers are signaled directly, so that
+ * they can be restarted based on their bgw_restart_time.
  */
 void
 TerminateBackgroundWorkersForDatabase(Oid databaseId)
 {
-	bool		signal_postmaster = false;
+	pid_t	   *pids;
+	int			npids = 0;
 
 	elog(DEBUG1, "attempting worker termination for database %u",
 		 databaseId);
 
-	LWLockAcquire(BackgroundWorkerLock, LW_EXCLUSIVE);
+	pids = palloc_array(pid_t, BackgroundWorkerData->total_slots);
+
+	LWLockAcquire(BackgroundWorkerLock, LW_SHARED);
 
 	/*
 	 * Iterate through slots, looking for workers connected to the given
@@ -1444,22 +1439,28 @@ TerminateBackgroundWorkersForDatabase(Oid databaseId)
 		if (slot->in_use &&
 			(slot->worker.bgw_flags & BGWORKER_INTERRUPTIBLE))
 		{
-			PGPROC	   *proc = BackendPidGetProc(slot->pid);
+			PGPROC	   *proc;
+			pid_t		pid = slot->pid;
 
+			LWLockAcquire(ProcArrayLock, LW_SHARED);
+			proc = BackendPidGetProcWithLock(pid);
 			if (proc && proc->databaseId == databaseId)
-			{
-				slot->terminate = true;
-				signal_postmaster = true;
-
-				elog(DEBUG1, "termination requested for worker (PID %d) on database %u",
-					 (int) slot->pid, databaseId);
-			}
+				pids[npids++] = pid;
+			LWLockRelease(ProcArrayLock);
 		}
 	}
 
 	LWLockRelease(BackgroundWorkerLock);
 
-	/* Make sure the postmaster notices the change to shared memory. */
-	if (signal_postmaster)
-		SendPostmasterSignal(PMSIGNAL_BACKGROUND_WORKER_CHANGE);
+	/*
+	 * Signal the workers, avoiding kill() while holding the locks.
+	 */
+	for (int i = 0; i < npids; i++)
+	{
+		elog(DEBUG1, "termination requested for worker (PID %d) on database %u",
+			 (int) pids[i], databaseId);
+		(void) kill(pids[i], SIGTERM);	/* ignore any error */
+	}
+
+	pfree(pids);
 }

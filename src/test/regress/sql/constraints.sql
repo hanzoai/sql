@@ -309,14 +309,26 @@ select * from check_constraint_status;
 alter table parted_ch_2 alter constraint cc_2 enforced; --error
 delete from parted_ch where a = 16;
 alter table parted_ch_2 alter constraint cc_2 enforced;
-alter table parted_ch_2 alter constraint cc not enforced;
-alter table parted_ch_2 alter constraint cc_1 not enforced;
+alter table parted_ch_2 alter constraint cc not enforced; --error
+alter table only parted_ch_2 alter constraint cc not enforced; --error
+alter table parted_ch_2 alter constraint cc_1 not enforced; --error
 alter table parted_ch_2 alter constraint cc_2 not enforced;
 
 --check these CHECK constraint status again
 select * from check_constraint_status;
 drop table parted_ch;
 drop view check_constraint_status;
+
+create table parted_ch(
+  a int, b int,
+  constraint cc check (a > 10) not enforced
+) partition by list(a);
+
+create table parted_ch_1(a int, b int);
+alter table parted_ch_1 add constraint cc check (a > 10) not valid;
+alter table parted_ch attach partition parted_ch_1  for values in (0, 1);
+alter table parted_ch alter constraint cc enforced; -- error
+drop table parted_ch;
 
 --
 -- Primary keys
