@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -45,6 +46,7 @@ type PQZAPConfig struct {
 	ListenAddr         string
 	BackendAddr        string
 	TLSConfig          *tls.Config
+	BackendTLSConfig   *tls.Config
 	Authorizer         WriteAuthorizer
 	HandshakeTimeout   time.Duration
 	DialTimeout        time.Duration
@@ -95,7 +97,7 @@ func verifyProxyTLSState(st *tls.ConnectionState) error {
 		return err
 	}
 	if st.DidResume || len(st.VerifiedChains) == 0 || len(st.PeerCertificates) == 0 {
-		return fmt.Errorf("%w: fresh verified ML-DSA-65 mTLS client identity required", transport.ErrPurePQRequired)
+		return fmt.Errorf("%w: fresh verified ML-DSA-65 mTLS peer identity required", transport.ErrPurePQRequired)
 	}
 	for i, cert := range st.PeerCertificates {
 		if !fleetCert(cert, i > 0) {
@@ -150,6 +152,78 @@ func BuildZAPServerTLSConfig(cfg Config) (*tls.Config, error) {
 		return nil, fmt.Errorf("%w: %w: ZAP: %v", ErrInvalidConfig, transport.ErrPurePQRequired, err)
 	}
 	return transport.PurePQTLSConfig(base), nil
+}
+
+// BuildZAPBackendTLSConfig loads the proxy's dedicated zap_fdw client identity.
+// The server name is a verification target only. Dialing always uses the literal loopback address.
+func BuildZAPBackendTLSConfig(cfg Config) (*tls.Config, error) {
+	pair, err := tls.LoadX509KeyPair(cfg.ZAPBackendTLSCert, cfg.ZAPBackendTLSKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: load SQL_ZAP_BACKEND_TLS_CERT/KEY: %v", ErrInvalidConfig, err)
+	}
+	pool, pq, err := loadCertPoolWithPQCheck(cfg.ZAPBackendTLSCA)
+	if err != nil || !pq {
+		return nil, fmt.Errorf("%w: %w: SQL_ZAP_BACKEND_TLS_CA requires ML-DSA-65/87 trust", ErrInvalidConfig, transport.ErrPurePQRequired)
+	}
+	return strictBackendTLS(&tls.Config{Certificates: []tls.Certificate{pair}, RootCAs: pool, ServerName: cfg.ZAPBackendServerName})
+}
+
+func strictBackendTLS(base *tls.Config) (*tls.Config, error) {
+	if base == nil || strings.TrimSpace(base.ServerName) == "" {
+		return nil, fmt.Errorf("%w: backend requires a verified server name and client TLS", ErrInvalidConfig)
+	}
+	c := base.Clone()
+	if err := enforceFleetIdentity(c, false); err != nil {
+		return nil, fmt.Errorf("%w: %w: backend: %v", ErrInvalidConfig, transport.ErrPurePQRequired, err)
+	}
+	leaf, err := x509.ParseCertificate(c.Certificates[0].Certificate[0])
+	if err != nil {
+		return nil, err
+	}
+	if len(leaf.ExtKeyUsage) > 0 || len(leaf.UnknownExtKeyUsage) > 0 {
+		allowed := false
+		for _, use := range leaf.ExtKeyUsage {
+			if use == x509.ExtKeyUsageClientAuth || use == x509.ExtKeyUsageAny {
+				allowed = true
+			}
+		}
+		if !allowed {
+			return nil, fmt.Errorf("%w: backend identity lacks client auth usage", ErrInvalidConfig)
+		}
+	}
+	c.Certificates = []tls.Certificate{c.Certificates[0]}
+	c.Certificates[0].Leaf = leaf
+	// Preserve selection callbacks without allowing a different identity on this hop.
+	if selectCert := c.GetClientCertificate; selectCert != nil {
+		c.GetClientCertificate = func(req *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, err := selectCert(req)
+			if err != nil {
+				return nil, err
+			}
+			if cert == nil || len(cert.Certificate) == 0 || !bytes.Equal(cert.Certificate[0], leaf.Raw) {
+				return nil, fmt.Errorf("%w: unexpected backend client certificate", transport.ErrPurePQRequired)
+			}
+			return cert, nil
+		}
+	}
+	return transport.PurePQTLSConfig(c), nil
+}
+
+// Require a certificate request on every fresh connection. TLS client handshakes
+// can otherwise succeed against one-way TLS despite a configured client identity.
+func handshakeBackend(ctx context.Context, raw net.Conn, base *tls.Config) (*tls.Conn, error) {
+	conn := tls.Client(raw, base)
+	if err := conn.HandshakeContext(ctx); err != nil {
+		return nil, err
+	}
+	state := conn.ConnectionState()
+	if len(state.LocalCertificate) == 0 || !bytes.Equal(state.LocalCertificate[0], base.Certificates[0].Certificate[0]) {
+		return nil, fmt.Errorf("%w: missing expected backend client identity", transport.ErrPurePQRequired)
+	}
+	if err := verifyProxyTLSState(&state); err != nil {
+		return nil, err
+	}
+	return conn, nil
 }
 
 // PQZAPProxy terminates unconditional strict Pure-PQ mTLS 1.3 ZAP
@@ -215,6 +289,21 @@ func NewPQZAPProxy(cfg PQZAPConfig) (*PQZAPProxy, error) {
 	if err := enforceFleetIdentity(tlsCfg, true); err != nil {
 		return nil, fmt.Errorf("sqlha: %w: %v", transport.ErrPurePQRequired, err)
 	}
+	if !fleetLoopbackBackend(cfg.BackendAddr) {
+		return nil, fmt.Errorf("%w: backend must be numeric loopback with a port", ErrInvalidConfig)
+	}
+	backendTLS, err := strictBackendTLS(cfg.BackendTLSConfig)
+	if err != nil {
+		return nil, err
+	}
+	listenerLeaf, err := x509.ParseCertificate(tlsCfg.Certificates[0].Certificate[0])
+	if err != nil {
+		return nil, err
+	}
+	if bytes.Equal(listenerLeaf.RawSubjectPublicKeyInfo, backendTLS.Certificates[0].Leaf.RawSubjectPublicKeyInfo) {
+		return nil, fmt.Errorf("%w: backend client must use a separate key from the listener", ErrInvalidConfig)
+	}
+	cfg.BackendTLSConfig = backendTLS
 	prevVerify := tlsCfg.VerifyConnection
 	auth := cfg.Authorizer
 	tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
@@ -410,7 +499,19 @@ func (p *PQZAPProxy) handleConn(conn net.Conn) {
 	}
 	defer p.untrackConn(backend)
 
-	proxyFullDuplex(tc, backend)
+	// Track the raw socket first so fencing and forced shutdown interrupt TLS too.
+	backendCtx, cancelBackend := context.WithTimeout(context.Background(), p.cfg.HandshakeTimeout)
+	secure, err := handshakeBackend(backendCtx, backend, p.cfg.BackendTLSConfig)
+	cancelBackend()
+	if err != nil {
+		p.logger.Warn("zap_fdw Pure-PQ mTLS handshake failed", "err", err)
+		return
+	}
+	defer secure.Close()
+	if !isWriteAuthorized(p.cfg.Authorizer) {
+		return
+	}
+	proxyFullDuplex(tc, secure)
 }
 
 func (p *PQZAPProxy) trackConn(c net.Conn) bool {

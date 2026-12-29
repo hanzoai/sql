@@ -113,6 +113,10 @@ type Config struct {
 	ZAPProxyOnly         bool
 	ZAPPQListen          string
 	ZAPBackendAddr       string
+	ZAPBackendTLSCert    string
+	ZAPBackendTLSKey     string
+	ZAPBackendTLSCA      string
+	ZAPBackendServerName string
 	ZAPTLSCert           string
 	ZAPTLSKey            string
 	ZAPTLSCA             string
@@ -136,26 +140,26 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 	sqlPlane := sqlDataPlane()
 
 	cfg := Config{
-		NodeID:              get("SQL_NODE_ID"),
-		AdvertiseAddr:       get("SQL_ADVERTISE_ADDR"),
-		DataDir:             defaultIfEmpty(get("SQL_DATA"), defaultSQLData),
-		ConfigFile:          defaultIfEmpty(get("SQL_CONFIG_FILE"), defaultSQLConfigFile),
-		SocketDir:           defaultIfEmpty(get("SQL_SOCKET_DIR"), defaultSQLSocketDir),
-		Port:                defaultSQLPort,
-		User:                get("SQL_USER"),
-		DB:                  defaultIfEmpty(get("SQL_DB"), defaultSQLDB),
-		Password:            get("SQL_PASSWORD"),
-		ReplicationUser:     get("SQL_REPLICATION_USER"),
-		ReplicationPassword: get("SQL_REPLICATION_PASSWORD"),
-		HAEndpoints:         splitCSV(defaultIfEmpty(get("HANZO_HA_ENDPOINTS"), defaultHAEndpoints)),
-		LeaseKey:            defaultIfEmpty(get("HANZO_HA_LEASE_KEY"), sqlPlane.LeaseKey),
-		Domain:              sqlPlane.Domain,
-		ServiceName:         defaultIfEmpty(get("HANZO_HA_SERVICE"), defaultHAService),
-		LeaseTTL:            defaultHALeaseTTL,
-		RenewInterval:       defaultHARenewEvery,
-		Takeover:            false,
-		Durability:          adapters.FinancialSyncStrict,
-		HealthAddr:          defaultIfEmpty(get("HANZO_HA_HEALTH_ADDR"), defaultHAHealthAddr),
+		NodeID:               get("SQL_NODE_ID"),
+		AdvertiseAddr:        get("SQL_ADVERTISE_ADDR"),
+		DataDir:              defaultIfEmpty(get("SQL_DATA"), defaultSQLData),
+		ConfigFile:           defaultIfEmpty(get("SQL_CONFIG_FILE"), defaultSQLConfigFile),
+		SocketDir:            defaultIfEmpty(get("SQL_SOCKET_DIR"), defaultSQLSocketDir),
+		Port:                 defaultSQLPort,
+		User:                 get("SQL_USER"),
+		DB:                   defaultIfEmpty(get("SQL_DB"), defaultSQLDB),
+		Password:             get("SQL_PASSWORD"),
+		ReplicationUser:      get("SQL_REPLICATION_USER"),
+		ReplicationPassword:  get("SQL_REPLICATION_PASSWORD"),
+		HAEndpoints:          splitCSV(defaultIfEmpty(get("HANZO_HA_ENDPOINTS"), defaultHAEndpoints)),
+		LeaseKey:             defaultIfEmpty(get("HANZO_HA_LEASE_KEY"), sqlPlane.LeaseKey),
+		Domain:               sqlPlane.Domain,
+		ServiceName:          defaultIfEmpty(get("HANZO_HA_SERVICE"), defaultHAService),
+		LeaseTTL:             defaultHALeaseTTL,
+		RenewInterval:        defaultHARenewEvery,
+		Takeover:             false,
+		Durability:           adapters.FinancialSyncStrict,
+		HealthAddr:           defaultIfEmpty(get("HANZO_HA_HEALTH_ADDR"), defaultHAHealthAddr),
 		HATLSCert:            get("SQL_HA_TLS_CERT"),
 		HATLSKey:             get("SQL_HA_TLS_KEY"),
 		HATLSCA:              get("SQL_HA_TLS_CA"),
@@ -164,6 +168,10 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		HAPurePQ:             true,
 		ZAPPQListen:          get("SQL_ZAP_PQ_LISTEN"),
 		ZAPBackendAddr:       defaultIfEmpty(get("SQL_ZAP_BACKEND_ADDR"), defaultZAPBackendAddr),
+		ZAPBackendTLSCert:    get("SQL_ZAP_BACKEND_TLS_CERT"),
+		ZAPBackendTLSKey:     get("SQL_ZAP_BACKEND_TLS_KEY"),
+		ZAPBackendTLSCA:      get("SQL_ZAP_BACKEND_TLS_CA"),
+		ZAPBackendServerName: get("SQL_ZAP_BACKEND_SERVER_NAME"),
 		ZAPTLSCert:           defaultIfEmpty(get("SQL_ZAP_TLS_CERT"), get("HANZO_ZAP_TLS_CERT")),
 		ZAPTLSKey:            defaultIfEmpty(get("SQL_ZAP_TLS_KEY"), get("HANZO_ZAP_TLS_KEY")),
 		ZAPTLSCA:             defaultIfEmpty(get("SQL_ZAP_TLS_CA"), get("HANZO_ZAP_TLS_CA")),
@@ -181,11 +189,19 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 			cfg.HATLSKey = filepath.Join(tlsDir, "tls.key")
 			cfg.HATLSCA = filepath.Join(tlsDir, "ca.crt")
 		}
+		if cfg.ZAPBackendTLSCert == "" && cfg.ZAPBackendTLSKey == "" {
+			cfg.ZAPBackendTLSCert = filepath.Join(tlsDir, "client.crt")
+			cfg.ZAPBackendTLSKey = filepath.Join(tlsDir, "client.key")
+		}
 		if cfg.ZAPTLSCert == "" && cfg.ZAPTLSKey == "" && cfg.ZAPTLSCA == "" {
 			cfg.ZAPTLSCert = filepath.Join(tlsDir, "tls.crt")
 			cfg.ZAPTLSKey = filepath.Join(tlsDir, "tls.key")
 			cfg.ZAPTLSCA = filepath.Join(tlsDir, "ca.crt")
 		}
+	}
+	cfg.ZAPBackendTLSCA = defaultIfEmpty(cfg.ZAPBackendTLSCA, cfg.ZAPTLSCA)
+	if cfg.ZAPBackendServerName == "" {
+		cfg.ZAPBackendServerName, _, _ = net.SplitHostPort(cfg.ZAPBackendAddr)
 	}
 	if rawProxyOnly := get("SQL_ZAP_PROXY_ONLY"); rawProxyOnly != "" {
 		b, err := parseBool(rawProxyOnly)
@@ -267,6 +283,14 @@ func RejectPatroniEnv(environ []string) error {
 
 // Validate enforces required fields and safety invariants on Config.
 func (c Config) Validate() error {
+	if c.ZAPProxyOnly || c.ZAPPQListen != "" {
+		if !fleetLoopbackBackend(c.ZAPBackendAddr) {
+			return fmt.Errorf("%w: SQL_ZAP_BACKEND_ADDR requires a numeric loopback IP and port", ErrInvalidConfig)
+		}
+		if c.ZAPBackendTLSCert == "" || c.ZAPBackendTLSKey == "" || c.ZAPBackendTLSCA == "" || strings.TrimSpace(c.ZAPBackendServerName) == "" {
+			return fmt.Errorf("%w: proxy requires SQL_ZAP_BACKEND_TLS_CERT/KEY (client.crt/client.key), backend CA and verified server name", ErrInvalidConfig)
+		}
+	}
 	if c.ZAPProxyOnly {
 		if strings.TrimSpace(c.ZAPPQListen) == "" {
 			return fmt.Errorf("%w: SQL_ZAP_PROXY_ONLY requires SQL_ZAP_PQ_LISTEN or SQL_ZAP_LISTEN", ErrInvalidConfig)
@@ -276,12 +300,6 @@ func (c Config) Validate() error {
 		}
 		if c.ZAPTLSCA == "" {
 			return fmt.Errorf("%w: SQL_ZAP_PROXY_ONLY requires SQL_ZAP_TLS_CA or HANZO_ZAP_TLS_CA for mutual Pure-PQ TLS (one-way TLS forbidden)", ErrInvalidConfig)
-		}
-		if strings.TrimSpace(c.ZAPBackendAddr) == "" {
-			return fmt.Errorf("%w: SQL_ZAP_BACKEND_ADDR must not be empty", ErrInvalidConfig)
-		}
-		if !fleetLoopbackBackend(c.ZAPBackendAddr) {
-			return fmt.Errorf("%w: SQL_ZAP_BACKEND_ADDR requires a numeric loopback IP and port", ErrInvalidConfig)
 		}
 		return nil
 	}
@@ -326,12 +344,6 @@ func (c Config) Validate() error {
 	if c.ZAPPQListen != "" {
 		if c.ZAPTLSCert == "" || c.ZAPTLSKey == "" || c.ZAPTLSCA == "" {
 			return fmt.Errorf("%w: SQL_ZAP_PQ_LISTEN requires SQL_ZAP_TLS_CERT, SQL_ZAP_TLS_KEY, and SQL_ZAP_TLS_CA (zero plaintext or one-way TLS fallback)", ErrInvalidConfig)
-		}
-		if strings.TrimSpace(c.ZAPBackendAddr) == "" {
-			return fmt.Errorf("%w: SQL_ZAP_BACKEND_ADDR must not be empty when SQL_ZAP_PQ_LISTEN is set", ErrInvalidConfig)
-		}
-		if !fleetLoopbackBackend(c.ZAPBackendAddr) {
-			return fmt.Errorf("%w: SQL_ZAP_BACKEND_ADDR requires a numeric loopback IP and port", ErrInvalidConfig)
 		}
 	}
 	return nil

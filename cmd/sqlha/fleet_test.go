@@ -16,6 +16,7 @@ func fleetEnv(p testMLDSA65PKI) map[string]string {
 		"SQL_NODE_ID":        "sql-test", "SQL_ADVERTISE_ADDR": "127.0.0.1:5432",
 		"SQL_USER": "test", "SQL_REPLICATION_USER": "replicator",
 		"SQL_ZAP_PQ_LISTEN": "127.0.0.1:9651", "SQL_ZAP_TLS_CA": p.caCertPath,
+		"SQL_ZAP_BACKEND_TLS_CERT": p.clientCertPath, "SQL_ZAP_BACKEND_TLS_KEY": p.clientKeyPath,
 		"SQL_ZAP_TLS_CERT": p.serverCertPath, "SQL_ZAP_TLS_KEY": p.serverKeyPath,
 		"SQL_HA_TLS_CA": p.caCertPath, "SQL_HA_TLS_CERT": p.clientCertPath, "SQL_HA_TLS_KEY": p.clientKeyPath,
 	}
@@ -35,6 +36,8 @@ func TestZeroConfigDefaultPQTLSDir(t *testing.T) {
 		}
 	}
 	copyFile(pki.caCertPath, filepath.Join(dir, "ca.crt"))
+	copyFile(pki.clientCertPath, filepath.Join(dir, "client.crt"))
+	copyFile(pki.clientKeyPath, filepath.Join(dir, "client.key"))
 	copyFile(pki.serverCertPath, filepath.Join(dir, "tls.crt"))
 	copyFile(pki.serverKeyPath, filepath.Join(dir, "tls.key"))
 
@@ -60,6 +63,9 @@ func TestZeroConfigDefaultPQTLSDir(t *testing.T) {
 	}
 	if _, err := BuildHanzodZAPConfig(cfg); err != nil {
 		t.Fatalf("BuildHanzodZAPConfig(auto-loaded): %v", err)
+	}
+	if _, err := BuildZAPBackendTLSConfig(cfg); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := BuildZAPServerTLSConfig(cfg); err != nil {
 		t.Fatalf("BuildZAPServerTLSConfig(auto-loaded): %v", err)

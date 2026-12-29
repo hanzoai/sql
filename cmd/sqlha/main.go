@@ -49,12 +49,18 @@ func main() {
 			logger.Error("PQ ZAP TLS configuration error", "err", err)
 			os.Exit(1)
 		}
+		backendTLS, err := BuildZAPBackendTLSConfig(cfg)
+		if err != nil {
+			logger.Error("PQ ZAP backend TLS configuration error", "err", err)
+			os.Exit(1)
+		}
 		zapProxy, err := NewPQZAPProxy(PQZAPConfig{
-			ListenAddr:  cfg.ZAPPQListen,
-			BackendAddr: cfg.ZAPBackendAddr,
-			TLSConfig:   zapTLS,
-			Authorizer:  staticPrimaryAuthorizer{},
-			Logger:      logger,
+			ListenAddr:       cfg.ZAPPQListen,
+			BackendAddr:      cfg.ZAPBackendAddr,
+			TLSConfig:        zapTLS,
+			BackendTLSConfig: backendTLS,
+			Authorizer:       staticPrimaryAuthorizer{},
+			Logger:           logger,
 		})
 		if err != nil {
 			logger.Error("failed to bind PQ ZAP listener", "err", err)
@@ -130,12 +136,18 @@ func main() {
 			logger.Error("PQ ZAP TLS configuration error", "err", err)
 			os.Exit(1)
 		}
+		backendTLS, err := BuildZAPBackendTLSConfig(cfg)
+		if err != nil {
+			logger.Error("PQ ZAP backend TLS configuration error", "err", err)
+			os.Exit(1)
+		}
 		zapProxy, err = NewPQZAPProxy(PQZAPConfig{
-			ListenAddr:  cfg.ZAPPQListen,
-			BackendAddr: cfg.ZAPBackendAddr,
-			TLSConfig:   zapTLS,
-			Authorizer:  sup,
-			Logger:      logger,
+			ListenAddr:       cfg.ZAPPQListen,
+			BackendAddr:      cfg.ZAPBackendAddr,
+			TLSConfig:        zapTLS,
+			BackendTLSConfig: backendTLS,
+			Authorizer:       sup,
+			Logger:           logger,
 		})
 		if err != nil {
 			logger.Error("failed to bind PQ ZAP listener", "err", err)

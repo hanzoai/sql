@@ -134,11 +134,11 @@ func generateTestPKI(t *testing.T) testPKI {
 	}
 }
 
-// startLoopbackZAPEchoBackend starts a minimal TCP loopback server simulating
+// startLoopbackZAPEchoBackend starts a strict mTLS loopback server simulating
 // zap_fdw on 127.0.0.1:0, echoing length-prefixed [uint32 BE len][payload] frames.
-func startLoopbackZAPEchoBackend(t *testing.T) (string, func()) {
+func startLoopbackZAPEchoBackend(t *testing.T, pki testMLDSA65PKI) (string, func()) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", transport.PurePQTLSConfig(&tls.Config{Certificates: []tls.Certificate{pki.serverCert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pki.rootPool}))
 	if err != nil {
 		t.Fatalf("listen echo backend: %v", err)
 	}
@@ -232,7 +232,7 @@ func TestPQZAPConfigFailFastWithoutTLS(t *testing.T) {
 func TestPQZAPProxyPrimaryPositiveAndGracefulDrain(t *testing.T) {
 	ctx := context.Background()
 	pki := generateMLDSA65PKI(t)
-	backendAddr, stopBackend := startLoopbackZAPEchoBackend(t)
+	backendAddr, stopBackend := startLoopbackZAPEchoBackend(t, pki)
 	defer stopBackend()
 
 	// Real Supervisor bootstrapped to RolePrimary + WriteAuthorized=true.
@@ -254,14 +254,15 @@ func TestPQZAPProxyPrimaryPositiveAndGracefulDrain(t *testing.T) {
 	}
 
 	env := map[string]string{
-		"SQL_NODE_ID":          "sql-0",
-		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
-		"SQL_USER":             "hanzo",
-		"SQL_REPLICATION_USER": "replicator",
-		"SQL_HA_TLS_CA":        pki.caCertPath,
-		"SQL_HA_TLS_CERT":      pki.clientCertPath,
-		"SQL_HA_TLS_KEY":       pki.clientKeyPath,
-		"SQL_ZAP_PQ_LISTEN":    "127.0.0.1:0",
+		"SQL_NODE_ID":              "sql-0",
+		"SQL_ADVERTISE_ADDR":       "10.0.0.10:5432",
+		"SQL_USER":                 "hanzo",
+		"SQL_REPLICATION_USER":     "replicator",
+		"SQL_HA_TLS_CA":            pki.caCertPath,
+		"SQL_HA_TLS_CERT":          pki.clientCertPath,
+		"SQL_HA_TLS_KEY":           pki.clientKeyPath,
+		"SQL_ZAP_PQ_LISTEN":        "127.0.0.1:0",
+		"SQL_ZAP_BACKEND_TLS_CERT": pki.clientCertPath, "SQL_ZAP_BACKEND_TLS_KEY": pki.clientKeyPath,
 		"SQL_ZAP_BACKEND_ADDR": backendAddr,
 		"SQL_ZAP_TLS_CERT":     pki.serverCertPath,
 		"SQL_ZAP_TLS_KEY":      pki.serverKeyPath,
@@ -280,10 +281,11 @@ func TestPQZAPProxyPrimaryPositiveAndGracefulDrain(t *testing.T) {
 	}
 
 	proxy, err := NewPQZAPProxy(PQZAPConfig{
-		ListenAddr:  "127.0.0.1:0",
-		BackendAddr: backendAddr,
-		TLSConfig:   serverTLS,
-		Authorizer:  sup,
+		ListenAddr:       "127.0.0.1:0",
+		BackendAddr:      backendAddr,
+		BackendTLSConfig: backendTestTLS(t, pki),
+		TLSConfig:        serverTLS,
+		Authorizer:       sup,
 	})
 	if err != nil {
 		t.Fatalf("NewPQZAPProxy: %v", err)
@@ -356,7 +358,7 @@ func TestPQZAPProxyPrimaryPositiveAndGracefulDrain(t *testing.T) {
 func TestPQZAPProxyRejectsClassicalOnlyClients(t *testing.T) {
 	ctx := context.Background()
 	pki := generateMLDSA65PKI(t)
-	backendAddr, stopBackend := startLoopbackZAPEchoBackend(t)
+	backendAddr, stopBackend := startLoopbackZAPEchoBackend(t, pki)
 	defer stopBackend()
 
 	store := lease.NewMemoryStore("quasar-1")
@@ -369,8 +371,9 @@ func TestPQZAPProxyRejectsClassicalOnlyClients(t *testing.T) {
 	}
 
 	proxy, err := NewPQZAPProxy(PQZAPConfig{
-		ListenAddr:  "127.0.0.1:0",
-		BackendAddr: backendAddr,
+		ListenAddr:       "127.0.0.1:0",
+		BackendAddr:      backendAddr,
+		BackendTLSConfig: backendTestTLS(t, pki),
 		TLSConfig: &tls.Config{
 			Certificates: []tls.Certificate{pki.serverCert},
 			ClientCAs:    pki.rootPool,
@@ -415,7 +418,7 @@ func TestPQZAPProxyRejectsClassicalOnlyClients(t *testing.T) {
 func TestPQZAPProxyRejectsStandbyAndDemotedSupervisor(t *testing.T) {
 	ctx := context.Background()
 	pki := generateMLDSA65PKI(t)
-	backendAddr, stopBackend := startLoopbackZAPEchoBackend(t)
+	backendAddr, stopBackend := startLoopbackZAPEchoBackend(t, pki)
 	defer stopBackend()
 
 	now := time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)
@@ -444,8 +447,9 @@ func TestPQZAPProxyRejectsStandbyAndDemotedSupervisor(t *testing.T) {
 	}
 
 	standbyProxy, err := NewPQZAPProxy(PQZAPConfig{
-		ListenAddr:  "127.0.0.1:0",
-		BackendAddr: backendAddr,
+		ListenAddr:       "127.0.0.1:0",
+		BackendAddr:      backendAddr,
+		BackendTLSConfig: backendTestTLS(t, pki),
 		TLSConfig: &tls.Config{
 			Certificates: []tls.Certificate{pki.serverCert},
 			ClientCAs:    pki.rootPool,
@@ -489,8 +493,9 @@ func TestPQZAPProxyRejectsStandbyAndDemotedSupervisor(t *testing.T) {
 	}
 
 	primaryProxy, err := NewPQZAPProxy(PQZAPConfig{
-		ListenAddr:  "127.0.0.1:0",
-		BackendAddr: backendAddr,
+		ListenAddr:       "127.0.0.1:0",
+		BackendAddr:      backendAddr,
+		BackendTLSConfig: backendTestTLS(t, pki),
 		TLSConfig: &tls.Config{
 			Certificates: []tls.Certificate{pki.serverCert},
 			ClientCAs:    pki.rootPool,
@@ -648,7 +653,7 @@ func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndHanzodZAP(t *testing.T) {
 	ctx := context.Background()
 	pki := generateMLDSA65PKI(t)
 	ecdsaPKI := generateTestPKI(t)
-	backendAddr, stopBackend := startLoopbackZAPEchoBackend(t)
+	backendAddr, stopBackend := startLoopbackZAPEchoBackend(t, pki)
 	defer stopBackend()
 
 	// Real Supervisor bootstrapped to RolePrimary + WriteAuthorized=true.
@@ -666,11 +671,12 @@ func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndHanzodZAP(t *testing.T) {
 
 	// 1. Auto-detect Pure-PQ on ML-DSA-65 certs (even without SQL_ZAP_PURE_PQ / SQL_HA_PURE_PQ set).
 	env := map[string]string{
-		"SQL_NODE_ID":          "sql-pure-0",
-		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
-		"SQL_USER":             "hanzo",
-		"SQL_REPLICATION_USER": "replicator",
-		"SQL_ZAP_PQ_LISTEN":    "127.0.0.1:0",
+		"SQL_NODE_ID":              "sql-pure-0",
+		"SQL_ADVERTISE_ADDR":       "10.0.0.10:5432",
+		"SQL_USER":                 "hanzo",
+		"SQL_REPLICATION_USER":     "replicator",
+		"SQL_ZAP_PQ_LISTEN":        "127.0.0.1:0",
+		"SQL_ZAP_BACKEND_TLS_CERT": pki.clientCertPath, "SQL_ZAP_BACKEND_TLS_KEY": pki.clientKeyPath,
 		"SQL_ZAP_BACKEND_ADDR": backendAddr,
 		"SQL_ZAP_TLS_CERT":     pki.serverCertPath,
 		"SQL_ZAP_TLS_KEY":      pki.serverKeyPath,
@@ -688,10 +694,11 @@ func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndHanzodZAP(t *testing.T) {
 		t.Fatalf("BuildZAPServerTLSConfig(ML-DSA auto): %v", err)
 	}
 	proxy, err := NewPQZAPProxy(PQZAPConfig{
-		ListenAddr:  "127.0.0.1:0",
-		BackendAddr: backendAddr,
-		TLSConfig:   serverTLS,
-		Authorizer:  sup,
+		ListenAddr:       "127.0.0.1:0",
+		BackendAddr:      backendAddr,
+		BackendTLSConfig: backendTestTLS(t, pki),
+		TLSConfig:        serverTLS,
+		Authorizer:       sup,
 	})
 	if err != nil {
 		t.Fatalf("NewPQZAPProxy(PurePQ): %v", err)
@@ -808,34 +815,37 @@ func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndHanzodZAP(t *testing.T) {
 
 	// 5. NEGATIVE: Unconditional Pure-PQ rejects ECDSA P-256 server certs and one-way TLS (missing CA) without any env flag.
 	if _, err := NewPQZAPProxy(PQZAPConfig{
-		ListenAddr:  "127.0.0.1:0",
-		BackendAddr: backendAddr,
-		TLSConfig:   &tls.Config{Certificates: []tls.Certificate{ecdsaPKI.serverCert}, ClientCAs: ecdsaPKI.rootPool},
-		Authorizer:  sup,
+		ListenAddr:       "127.0.0.1:0",
+		BackendAddr:      backendAddr,
+		BackendTLSConfig: backendTestTLS(t, pki),
+		TLSConfig:        &tls.Config{Certificates: []tls.Certificate{ecdsaPKI.serverCert}, ClientCAs: ecdsaPKI.rootPool},
+		Authorizer:       sup,
 	}); !errors.Is(err, transport.ErrPurePQRequired) {
 		t.Fatalf("NewPQZAPProxy(ECDSA) = %v, want transport.ErrPurePQRequired", err)
 	}
 	if _, err := NewPQZAPProxy(PQZAPConfig{
-		ListenAddr:  "127.0.0.1:0",
-		BackendAddr: backendAddr,
-		TLSConfig:   &tls.Config{Certificates: []tls.Certificate{pki.serverCert}}, // missing ClientCAs (one-way TLS)
-		Authorizer:  sup,
+		ListenAddr:       "127.0.0.1:0",
+		BackendAddr:      backendAddr,
+		BackendTLSConfig: backendTestTLS(t, pki),
+		TLSConfig:        &tls.Config{Certificates: []tls.Certificate{pki.serverCert}}, // missing ClientCAs (one-way TLS)
+		Authorizer:       sup,
 	}); !errors.Is(err, transport.ErrPurePQRequired) {
 		t.Fatalf("NewPQZAPProxy(no ClientCAs) = %v, want transport.ErrPurePQRequired", err)
 	}
 
 	badZAPEnv := map[string]string{
-		"SQL_NODE_ID":          "sql-bad",
-		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
-		"SQL_USER":             "hanzo",
-		"SQL_REPLICATION_USER": "replicator",
-		"SQL_HA_TLS_CA":        pki.caCertPath,
-		"SQL_HA_TLS_CERT":      pki.clientCertPath,
-		"SQL_HA_TLS_KEY":       pki.clientKeyPath,
-		"SQL_ZAP_PQ_LISTEN":    "127.0.0.1:0",
-		"SQL_ZAP_TLS_CERT":     ecdsaPKI.serverCertPath,
-		"SQL_ZAP_TLS_KEY":      ecdsaPKI.serverKeyPath,
-		"SQL_ZAP_TLS_CA":       ecdsaPKI.caCertPath,
+		"SQL_NODE_ID":              "sql-bad",
+		"SQL_ADVERTISE_ADDR":       "10.0.0.10:5432",
+		"SQL_USER":                 "hanzo",
+		"SQL_REPLICATION_USER":     "replicator",
+		"SQL_HA_TLS_CA":            pki.caCertPath,
+		"SQL_HA_TLS_CERT":          pki.clientCertPath,
+		"SQL_HA_TLS_KEY":           pki.clientKeyPath,
+		"SQL_ZAP_PQ_LISTEN":        "127.0.0.1:0",
+		"SQL_ZAP_BACKEND_TLS_CERT": pki.clientCertPath, "SQL_ZAP_BACKEND_TLS_KEY": pki.clientKeyPath,
+		"SQL_ZAP_TLS_CERT": ecdsaPKI.serverCertPath,
+		"SQL_ZAP_TLS_KEY":  ecdsaPKI.serverKeyPath,
+		"SQL_ZAP_TLS_CA":   ecdsaPKI.caCertPath,
 	}
 	badZAPCfg, err := LoadConfigFromEnv(func(k string) string { return badZAPEnv[k] }, nil)
 	if err != nil {
@@ -942,7 +952,8 @@ func TestLoadConfig_ZAPProxyOnlyMode(t *testing.T) {
 	pki := generateMLDSA65PKI(t)
 	// Zero opt-in PQ flags needed: SQL_ZAP_PROXY_ONLY unconditionally enforces Pure-PQ mTLS 1.3.
 	env := map[string]string{
-		"SQL_ZAP_PROXY_ONLY": "true",
+		"SQL_ZAP_PROXY_ONLY":       "true",
+		"SQL_ZAP_BACKEND_TLS_CERT": pki.clientCertPath, "SQL_ZAP_BACKEND_TLS_KEY": pki.clientKeyPath,
 		"SQL_ZAP_LISTEN":     ":9651",
 		"HANZO_ZAP_TLS_CERT": pki.serverCertPath,
 		"HANZO_ZAP_TLS_KEY":  pki.serverKeyPath,
@@ -967,5 +978,172 @@ func TestLoadConfig_ZAPProxyOnlyMode(t *testing.T) {
 	delete(env, "HANZO_ZAP_TLS_CERT")
 	if _, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("expected ErrInvalidConfig when certs missing in proxy-only mode, got %v", err)
+	}
+}
+
+func backendTestTLS(t *testing.T, p testMLDSA65PKI) *tls.Config {
+	t.Helper()
+	env := fleetEnv(p)
+	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := BuildZAPBackendTLSConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestProxyBackendFailClosed(t *testing.T) {
+	p := generateMLDSA65PKI(t)
+	env := fleetEnv(p)
+	get := func(k string) string { return env[k] }
+	delete(env, "SQL_ZAP_BACKEND_TLS_KEY")
+	if _, err := LoadConfigFromEnv(get, nil); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("missing backend key: %v", err)
+	}
+	delete(env, "SQL_ZAP_PQ_LISTEN")
+	if _, err := LoadConfigFromEnv(get, nil); err != nil {
+		t.Fatalf("HA-only needs no backend: %v", err)
+	}
+	env["SQL_ZAP_PROXY_ONLY"] = "true"
+	if _, err := LoadConfigFromEnv(get, nil); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("standalone missing backend key: %v", err)
+	}
+	for name, weaken := range map[string]func(*PQZAPConfig){
+		"remote":            func(c *PQZAPConfig) { c.BackendAddr = "192.0.2.1:9652" },
+		"nil":               func(c *PQZAPConfig) { c.BackendTLSConfig = nil },
+		"no roots":          func(c *PQZAPConfig) { c.BackendTLSConfig.RootCAs = nil },
+		"missing name":      func(c *PQZAPConfig) { c.BackendTLSConfig.ServerName = "" },
+		"no cert":           func(c *PQZAPConfig) { c.BackendTLSConfig.Certificates = nil },
+		"server cert":       func(c *PQZAPConfig) { c.BackendTLSConfig.Certificates = []tls.Certificate{p.serverCert} },
+		"skip verification": func(c *PQZAPConfig) { c.BackendTLSConfig.InsecureSkipVerify = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := PQZAPConfig{ListenAddr: "127.0.0.1:0", Authorizer: staticPrimaryAuthorizer{}, TLSConfig: &tls.Config{Certificates: []tls.Certificate{p.serverCert}, ClientCAs: p.rootPool}, BackendTLSConfig: backendTestTLS(t, p)}
+			weaken(&c)
+			proxy, err := NewPQZAPProxy(c)
+			if proxy != nil {
+				proxy.Close()
+			}
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("unsafe proxy setup: %v", err)
+			}
+		})
+	}
+}
+
+func TestProxyBackendRequiresFreshMutualTLS(t *testing.T) {
+	p := generateMLDSA65PKI(t)
+	other := generateMLDSA65PKI(t)
+	reject := errors.New("custom verification rejected peer")
+	for _, name := range []string{"valid", "one-way", "wrong name", "untrusted", "hybrid", "callback"} {
+		t.Run(name, func(t *testing.T) {
+			c := backendTestTLS(t, p)
+			s := &tls.Config{Certificates: []tls.Certificate{p.serverCert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: p.rootPool, MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.MLKEM1024}}
+			switch name {
+			case "valid":
+				c.ServerName = "localhost"
+			case "one-way":
+				s.ClientAuth = tls.NoClientCert
+			case "wrong name":
+				c.ServerName = "wrong.invalid"
+			case "untrusted":
+				c.RootCAs = other.rootPool
+			case "hybrid":
+				s.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+			case "callback":
+				c.VerifyConnection = func(tls.ConnectionState) error { return reject }
+			}
+			c, err := strictBackendTLS(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			raw, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			server, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- tls.Server(server, s).HandshakeContext(ctx) }()
+			_, err = handshakeBackend(ctx, raw, c)
+			raw.Close()
+			serverErr := <-done
+			if name == "valid" {
+				if err != nil || serverErr != nil {
+					t.Fatalf("backend: %v server: %v", err, serverErr)
+				}
+			} else if err == nil {
+				t.Fatal("unsafe backend accepted")
+			}
+			if name == "callback" && !errors.Is(err, reject) {
+				t.Fatalf("lost verify callback: %v", err)
+			}
+			if name == "one-way" && !errors.Is(err, transport.ErrPurePQRequired) {
+				t.Fatalf("missing client certificate gate: %v", err)
+			}
+		})
+	}
+}
+
+func TestProxyStalledPlainBackendShutdown(t *testing.T) {
+	p := generateMLDSA65PKI(t)
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	proxy, err := NewPQZAPProxy(PQZAPConfig{ListenAddr: "127.0.0.1:0", BackendAddr: ln.Addr().String(), Authorizer: staticPrimaryAuthorizer{}, TLSConfig: &tls.Config{Certificates: []tls.Certificate{p.serverCert}, ClientCAs: p.rootPool}, BackendTLSConfig: backendTestTLS(t, p), HandshakeTimeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.Start()
+	defer proxy.Close()
+	client, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", proxy.Addr().String(), backendTestTLS(t, p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	payload := []byte("binary request must never reach plaintext backend")
+	if _, err := client.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	ln.SetDeadline(time.Now().Add(2 * time.Second))
+	raw, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	raw.SetDeadline(time.Now().Add(2 * time.Second))
+	var hdr [5]byte
+	if _, err := io.ReadFull(raw, hdr[:]); err != nil || hdr[0] != 22 {
+		t.Fatalf("expected TLS handshake: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- proxy.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("forced shutdown did not interrupt backend handshake")
+	}
+	data, err := io.ReadAll(raw)
+	if err != nil || bytes.Contains(data, payload) {
+		t.Fatalf("unexpected backend data or error: %v", err)
 	}
 }
