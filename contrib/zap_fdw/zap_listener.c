@@ -175,6 +175,7 @@ static bool
 zap_effective_require_pq(void)
 {
     return zap_require_pq ||
+	   (zap_worker_role && zap_worker_role[0]) ||
            env_is_truthy("HANZO_ZAP_REQUIRE_PQ") ||
            env_is_truthy("SQL_ZAP_REQUIRE_PQ");
 }
@@ -2100,6 +2101,19 @@ _PG_init(void)
 
     if (!process_shared_preload_libraries_in_progress || !zap_enabled)
         return;
+
+	/*
+	 * Do not give a network client the bootstrap superuser's privileges.
+	 * Keep PostgreSQL available for recovery and role provisioning, but
+	 * register no PQ listener or workers without an explicit login.
+	 */
+	if (zap_effective_require_pq() && (!zap_worker_role || !zap_worker_role[0]))
+	{
+		ereport(WARNING,
+				(errmsg("zap: PQ listener disabled until zap.worker_role is configured"),
+				 errhint("Set a restricted LOGIN role and restart the member.")));
+		return;
+	}
 
     zap_open_handoff();
     zap_resolve_listen(bind_addr, sizeof(bind_addr), &port);

@@ -48,10 +48,23 @@ zap.tx_workers = 1
 EOF
 [ -z "$L" ] || echo "dynamic_library_path = '$L:\$libdir'" >>data/postgresql.conf
 
-HANZO_ZAP_REQUIRE_PQ=true \
-SQL_ZAP_TLS_CERT="$w/tls/server.crt" \
-SQL_ZAP_TLS_KEY="$w/tls/server.key" \
-SQL_ZAP_TLS_CA="$w/tls/ca.crt" \
+# A missing role must keep the PQ listener closed without blocking SQL
+# recovery or provisioning. Give the negative case the same valid PKI.
+export HANZO_ZAP_REQUIRE_PQ=true SQL_ZAP_TLS_CERT="$w/tls/server.crt"
+export SQL_ZAP_TLS_KEY="$w/tls/server.key" SQL_ZAP_TLS_CA="$w/tls/ca.crt"
+"$B/pg_ctl" -D data -l log -w start >/dev/null
+grep -q 'PQ listener disabled until zap.worker_role is configured' log
+"$B/psql" -Xqw -v ON_ERROR_STOP=1 -h "$w" -p 27550 -d postgres \
+  -c 'CREATE ROLE zap_test LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS'
+if printf '' | openssl s_client -connect "127.0.0.1:$Z" -tls1_3 -groups MLKEM1024 \
+     -CAfile tls/ca.crt -cert tls/client.crt -key tls/client.key \
+     -brief 2>&1 | grep -q 'Protocol version: TLSv1.3'; then
+  echo "verify-pq-zap: PQ listener accepted traffic without a worker role" >&2
+  exit 1
+fi
+"$B/pg_ctl" -D data -m fast -w stop >/dev/null
+echo "zap.worker_role = 'zap_test'" >>data/postgresql.conf
+
 SQL_ZAP_DISABLE_JSON=true \
   "$B/pg_ctl" -D data -l log -w start >/dev/null
 

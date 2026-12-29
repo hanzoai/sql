@@ -78,3 +78,8 @@ require (
 	lux.network/threshold v1.12.19 // indirect
 	lux.network/zap v1.2.14 // indirect
 )
+
+godebug (
+	tlsauth=pq
+	tlskex=pq
+)
