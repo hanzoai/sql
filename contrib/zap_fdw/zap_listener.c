@@ -5,9 +5,8 @@
  * configurable port (default 9651, or SQL_ZAP_LISTEN):
  *   - Native Binary SQL ZAP opcodes (0x10..0x15 -> 0x1F): zero HTTP, zero JSON
  *     (parameterized SQL query/exec, search_path binding, transactions, ping).
- *   - Legacy ZAP-HTTP compatibility frames (type 1 -> 2) for hanzoai/orm and
- *     hanzoai/iam during zero-downtime rollout (disableable via
- *     zap.allow_legacy_json=off or SQL_ZAP_DISABLE_JSON=true).
+ *   - Legacy ZAP-HTTP compatibility frames require explicit opt-in and
+ *     are always disabled in strict PQ mode and for a restricted worker.
  *
  * Transport security:
  *   - Enforces OpenSSL 3.5+ Pure-PQ mTLS 1.3 (TLS 1.3 only, FIPS 203 MLKEM1024,
@@ -30,6 +29,9 @@
 #include "postgres.h"
 #include "fmgr.h"
 #include "miscadmin.h"
+#include "access/htup_details.h"
+#include "catalog/pg_authid.h"
+#include "utils/syscache.h"
 #include "postmaster/bgworker.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
@@ -87,6 +89,7 @@ static char *zap_listen_address = NULL;
 static int   zap_port = 9651;
 static int   zap_workers = 4;
 static char *zap_database = NULL;
+static char *zap_worker_role = NULL;
 static int   zap_tx_workers = 8;
 static int   zap_tx_idle_timeout = 10000;    /* ms */
 static int   zap_max_conns = 256;            /* per statement worker */
@@ -95,7 +98,7 @@ static char *zap_tls_cert = NULL;
 static char *zap_tls_key = NULL;
 static char *zap_tls_ca = NULL;
 static char *zap_tls_groups = NULL;
-static bool  zap_allow_legacy_json = true;
+static bool  zap_allow_legacy_json = false;
 
 /* Process-local Pure-PQ mTLS 1.3 SSL_CTX (initialized in statement workers). */
 static SSL_CTX *zap_ssl_ctx = NULL;
@@ -128,6 +131,7 @@ extern void  zap_bin_sql_exec(const char *sql, uint32_t sql_len,
                               const char *search_path, bool read_only,
                               uint32_t *status, uint64_t *affected_out, StringInfo err_out);
 extern void  zap_ensure_tables(void);
+static void  zap_check_worker_role(void);
 extern void  zap_append_json_string(StringInfo buf, const char *s);
 extern char *zap_kv_get(const char *key);
 extern char *zap_kv_set(const char *key, const char *value, const char *kind);
@@ -168,21 +172,20 @@ first_nonempty(const char *a, const char *b, const char *c)
 }
 
 static bool
-zap_legacy_json_allowed(void)
-{
-    if (!zap_allow_legacy_json)
-        return false;
-    if (env_is_truthy("SQL_ZAP_DISABLE_JSON") || env_is_truthy("HANZO_ZAP_DISABLE_JSON"))
-        return false;
-    return true;
-}
-
-static bool
 zap_effective_require_pq(void)
 {
     return zap_require_pq ||
            env_is_truthy("HANZO_ZAP_REQUIRE_PQ") ||
            env_is_truthy("SQL_ZAP_REQUIRE_PQ");
+}
+
+static bool
+zap_legacy_json_allowed(void)
+{
+	return zap_allow_legacy_json && !zap_effective_require_pq() &&
+		   !(zap_worker_role && zap_worker_role[0]) &&
+		   !env_is_truthy("SQL_ZAP_DISABLE_JSON") &&
+		   !env_is_truthy("HANZO_ZAP_DISABLE_JSON");
 }
 
 static bool
@@ -1010,6 +1013,7 @@ zap_start(void)
 {
     zap_reload();
     StartTransactionCommand();
+	zap_check_worker_role();
     ResetAllOptions();
     SetConfigOption("session_authorization",
                     GetUserNameFromId(GetAuthenticatedUserId(), false),
@@ -1500,6 +1504,46 @@ zap_resolve_database(void)
     return "postgres";
 }
 
+/*
+ * A listener is bound to a single identity at postmaster startup. Neither
+ * a client frame nor a search path may choose its login. Check the actual
+ * authenticated role, including changes made after startup, before each
+ * new transaction on a reused worker.
+ */
+static void
+zap_check_worker_role(void)
+{
+	HeapTuple tuple;
+	Form_pg_authid role;
+	bool valid;
+
+	if (!zap_worker_role || !zap_worker_role[0])
+		return;
+	tuple = SearchSysCache1(AUTHOID, ObjectIdGetDatum(GetAuthenticatedUserId()));
+	if (!HeapTupleIsValid(tuple))
+		ereport(FATAL, (errmsg("zap: configured worker role no longer exists")));
+	role = (Form_pg_authid) GETSTRUCT(tuple);
+	valid = strcmp(NameStr(role->rolname), zap_worker_role) == 0 &&
+			role->rolcanlogin && !role->rolsuper && !role->rolcreaterole &&
+			!role->rolcreatedb && !role->rolreplication && !role->rolbypassrls;
+	ReleaseSysCache(tuple);
+	if (!valid)
+		ereport(FATAL,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("zap: worker_role must be a non-administrative login")));
+}
+
+static bool
+zap_check_role_setting(char **value, void **extra, GucSource source)
+{
+	if (*value && (!(*value)[0] || strlen(*value) >= NAMEDATALEN))
+	{
+		GUC_check_errdetail("Specify a nonempty PostgreSQL role name shorter than NAMEDATALEN.");
+		return false;
+	}
+	return true;
+}
+
 static void
 zap_worker_init(void)
 {
@@ -1507,12 +1551,15 @@ zap_worker_init(void)
     pqsignal(SIGHUP, SignalHandlerForConfigReload);
     BackgroundWorkerUnblockSignals();
     RegisterXactCallback(zap_precommit, NULL);
-    BackgroundWorkerInitializeConnection(zap_resolve_database(), NULL, 0);
+	BackgroundWorkerInitializeConnection(zap_resolve_database(),
+										 zap_worker_role && zap_worker_role[0] ? zap_worker_role : NULL, 0);
 
     SetCurrentStatementStartTimestamp();
     StartTransactionCommand();
     PushActiveSnapshot(GetTransactionSnapshot());
-    zap_ensure_tables();
+	zap_check_worker_role();
+	if (zap_legacy_json_allowed())
+		zap_ensure_tables();
     PopActiveSnapshot();
     CommitTransactionCommand();
 }
@@ -2014,6 +2061,10 @@ _PG_init(void)
                                "Database the ZAP listener connects to (default $SQL_DB).",
                                NULL, &zap_database, NULL,
                                PGC_POSTMASTER, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("zap.worker_role",
+							   "Non-administrative login for all binary SQL workers on this listener.",
+							   NULL, &zap_worker_role, NULL,
+							   PGC_POSTMASTER, 0, zap_check_role_setting, NULL, NULL);
     DefineCustomIntVariable("zap.tx_idle_timeout",
                             "Milliseconds a transaction connection may sit idle before it is closed and its transaction rolled back.",
                             NULL, &zap_tx_idle_timeout, 10000, 100, 3600000,
@@ -2044,7 +2095,7 @@ _PG_init(void)
                                PGC_POSTMASTER, 0, NULL, NULL, NULL);
     DefineCustomBoolVariable("zap.allow_legacy_json",
                              "Allow legacy ZAP-HTTP compatibility frames (type=1) alongside native binary SQL opcodes (0x10..0x15).",
-                             NULL, &zap_allow_legacy_json, true,
+							 NULL, &zap_allow_legacy_json, false,
                              PGC_POSTMASTER, 0, NULL, NULL, NULL);
 
     if (!process_shared_preload_libraries_in_progress || !zap_enabled)

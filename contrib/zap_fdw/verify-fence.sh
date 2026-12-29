@@ -24,6 +24,7 @@ unix_socket_directories = '$w'
 fsync = off
 shared_preload_libraries = 'zap_fdw'
 zap.enabled = on
+zap.allow_legacy_json = on
 zap.listen_address = '127.0.0.1'
 zap.port = $Z
 zap.database = 'postgres'

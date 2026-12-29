@@ -63,7 +63,8 @@ func findLocalPG19AndZapFDW(t *testing.T) (pgBinDir, zapLibDir string) {
 //  2. Raw plaintext TCP and raw HTTP/1.1 requests are rejected fail-closed.
 //  3. Classical TLS curves (P-256, X25519), hybrid X25519MLKEM768, TLS 1.2,
 //     missing client cert, untrusted CA, and ECDSA client certs are rejected.
-//  4. Legacy JSON-in-ZAP frames are rejected when SQL_ZAP_DISABLE_JSON=true.
+//  4. Both worker types use the configured restricted role and database,
+//     and strict mode rejects legacy JSON even with a stale opt-in.
 func TestZapFDW_PurePQmTLS_BinarySQL_E2E(t *testing.T) {
 	pgBinDir, zapLibDir := findLocalPG19AndZapFDW(t)
 	pki := generateMLDSA65PKI(t)
@@ -85,6 +86,15 @@ func TestZapFDW_PurePQmTLS_BinarySQL_E2E(t *testing.T) {
 		t.Fatalf("initdb failed: %v\n%s", err, string(out))
 	}
 
+	// Bootstrap the test login before any listener can bind. No credentials
+	// or administrative connection are available to the ZAP client.
+	bootstrap := exec.Command(filepath.Join(pgBinDir, "postgres"), "--single", "-D", dataDir, "postgres")
+	bootstrap.Stdin = strings.NewReader("CREATE ROLE zap_test LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;\n" +
+		"CREATE DATABASE zap_test_db OWNER zap_test;\n")
+	if out, err := bootstrap.CombinedOutput(); err != nil || strings.Contains(string(out), "ERROR:") {
+		t.Fatalf("bootstrap restricted database: %v\n%s", err, out)
+	}
+
 	confAppend := fmt.Sprintf(`
 port = %d
 listen_addresses = ''
@@ -95,7 +105,9 @@ dynamic_library_path = '%s:$libdir'
 zap.enabled = on
 zap.listen_address = '127.0.0.1'
 zap.port = %d
-zap.database = 'postgres'
+zap.database = 'zap_test_db'
+zap.worker_role = 'zap_test'
+zap.allow_legacy_json = on
 zap.workers = 1
 zap.tx_workers = 2
 `, pgPort, workDir, zapLibDir, zapPort)
@@ -118,7 +130,8 @@ zap.tx_workers = 2
 		"SQL_ZAP_TLS_CERT="+pki.serverCertPath,
 		"SQL_ZAP_TLS_KEY="+pki.serverKeyPath,
 		"SQL_ZAP_TLS_CA="+pki.caCertPath,
-		"SQL_ZAP_DISABLE_JSON=true",
+		"SQL_ZAP_DISABLE_JSON=false",
+		"HANZO_ZAP_DISABLE_JSON=false",
 	)
 	if out, err := startCmd.CombinedOutput(); err != nil {
 		logBytes, _ := os.ReadFile(logFile)
@@ -171,6 +184,21 @@ zap.tx_workers = 2
 	}
 
 	// 1. Native binary SQL EXEC + QUERY (typed OIDs, NULL, tenant search_path).
+	checkIdentity := func(worker string, conn interface {
+		Query(context.Context, string, string, bool, ...SQLArg) (*SQLResultSet, error)
+	}) {
+		t.Helper()
+		rows, err := conn.Query(ctx, "SELECT session_user, current_user, current_database(), current_setting('is_superuser')", "", true)
+		if err != nil || rows == nil || len(rows.Rows) != 1 || len(rows.Rows[0]) != 4 {
+			t.Fatalf("%s worker identity: rows=%v err=%v", worker, rows, err)
+		}
+		for i, want := range []string{"zap_test", "zap_test", "zap_test_db", "off"} {
+			if got := string(rows.Rows[0][i].Value); got != want {
+				t.Fatalf("%s worker column %d = %q, want %q", worker, i, got, want)
+			}
+		}
+	}
+	checkIdentity("statement", client)
 	if _, err := client.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS tenant_pq", ""); err != nil {
 		t.Fatalf("CREATE SCHEMA: %v", err)
 	}
@@ -204,6 +232,7 @@ zap.tx_workers = 2
 	if err != nil {
 		t.Fatalf("Begin commit tx: %v", err)
 	}
+	checkIdentity("transaction", tx)
 	if _, err := tx.Exec(ctx, "INSERT INTO items (id, name, note) VALUES ($1, $2, $3)", "tenant_pq",
 		SQLArg{OID: 20, Value: []byte("77")}, TextArg("committed-tx"), TextArg("ok"),
 	); err != nil {
@@ -231,7 +260,7 @@ zap.tx_workers = 2
 		t.Fatalf("count after commit+rollback = %+v err=%v, want 2", rs2, err)
 	}
 
-	// 3. Reject legacy JSON-in-ZAP frame (type=1) when SQL_ZAP_DISABLE_JSON=true.
+	// 3. Strict PQ mode refuses legacy JSON even if the old setting is on.
 	t.Run("reject_legacy_json_frame", func(t *testing.T) {
 		conn, err := client.dialPurePQ(ctx)
 		if err != nil {
