@@ -2099,8 +2099,10 @@ _PG_init(void)
 							 NULL, &zap_allow_legacy_json, false,
                              PGC_POSTMASTER, 0, NULL, NULL, NULL);
 
-    if (!process_shared_preload_libraries_in_progress || !zap_enabled)
-        return;
+	if (!process_shared_preload_libraries_in_progress || !zap_enabled)
+	{
+		return;
+	}
 
 	/*
 	 * Do not give a network client the bootstrap superuser's privileges.
