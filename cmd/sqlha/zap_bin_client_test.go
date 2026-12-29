@@ -199,6 +199,55 @@ zap.tx_workers = 2
 		}
 	}
 	checkIdentity("statement", client)
+
+	// Exercise the production two-hop path against the actual C listener. The
+	// first query on a new Cloud connection checks both login and database.
+	proxyConfig := Config{
+		ZAPTLSCert: pki.serverCertPath, ZAPTLSKey: pki.serverKeyPath, ZAPTLSCA: pki.caCertPath,
+		ZAPBackendTLSCert: pki.clientCertPath, ZAPBackendTLSKey: pki.clientKeyPath,
+		ZAPBackendTLSCA: pki.caCertPath, ZAPBackendServerName: "localhost",
+	}
+	front, err := BuildZAPServerTLSConfig(proxyConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := BuildZAPBackendTLSConfig(proxyConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := NewPQZAPProxy(PQZAPConfig{
+		ListenAddr: "127.0.0.1:0", BackendAddr: zapAddr, TLSConfig: front,
+		BackendTLSConfig: back, Authorizer: staticPrimaryAuthorizer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.Start()
+	defer proxy.Close()
+	proxied, err := NewSQLBinClient(SQLBinClientConfig{
+		Addr: proxy.Addr().String(), CertFile: pki.clientCertPath,
+		KeyFile: pki.clientKeyPath, CAFile: pki.caCertPath, ServerName: "localhost",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const identitySQL = `SELECT
+    ($1 = '' OR (session_user::pg_catalog.text COLLATE "C" = $1
+                AND current_user::pg_catalog.text COLLATE "C" = $1))
+    AND ($2 = '' OR pg_catalog.current_database()::pg_catalog.text COLLATE "C" = $2)
+    AS zap_identity`
+	for _, tc := range []struct{ user, database, want string }{
+		{"zap_test", "zap_test_db", "t"}, {"", "zap_test_db", "t"},
+		{"unrelated", "zap_test_db", "f"}, {"zap_test", "wrong_database", "f"},
+	} {
+		rows, err := proxied.Query(ctx, identitySQL, "", true, TextArg(tc.user), TextArg(tc.database))
+		if err != nil || rows == nil || len(rows.Columns) != 1 ||
+			rows.Columns[0].Name != "zap_identity" || rows.Columns[0].OID != 16 ||
+			len(rows.Rows) != 1 || len(rows.Rows[0]) != 1 || string(rows.Rows[0][0].Value) != tc.want {
+			t.Fatalf("proxied identity for %q/%q: want %s, got %+v, err=%v", tc.user, tc.database, tc.want, rows, err)
+		}
+	}
+	checkIdentity("proxy", proxied)
 	if _, err := client.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS tenant_pq", ""); err != nil {
 		t.Fatalf("CREATE SCHEMA: %v", err)
 	}
