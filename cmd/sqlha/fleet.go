@@ -27,10 +27,23 @@ func tlsBundleExists(dir string) bool {
 	return true
 }
 
-// The plaintext hop after ZAP termination must stay in this network namespace.
-// Parse an IP literal directly so this decision never depends on DNS.
+// stripZAPScheme removes a zap+pq:// or zap+purepq:// prefix if present,
+// returning the remaining host:port string.
+func stripZAPScheme(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, pfx := range []string{"zap+purepq://", "zap+pq://"} {
+		if len(s) >= len(pfx) && strings.EqualFold(s[:len(pfx)], pfx) {
+			return s[len(pfx):]
+		}
+	}
+	return s
+}
+
+// The backend hop after ZAP termination must stay in this network namespace.
+// Accept bare numeric loopback host:port or zap+pq:// / zap+purepq:// loopback
+// endpoints, and parse an IP literal directly so this decision never depends on DNS.
 func fleetLoopbackBackend(raw string) bool {
-	ap, err := netip.ParseAddrPort(raw)
+	ap, err := netip.ParseAddrPort(stripZAPScheme(raw))
 	return err == nil && ap.Port() != 0 && ap.Addr().Zone() == "" && ap.Addr().IsLoopback()
 }
 

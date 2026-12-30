@@ -291,9 +291,9 @@ func TestConfigParsingAndDefaults(t *testing.T) {
 		"SQL_USER":                 "hanzo",
 		"SQL_REPLICATION_USER":     "replicator",
 		"SQL_REPLICATION_PASSWORD": "secret",
-		"SQL_HA_TLS_CA":            "/etc/hanzo/tls/ca.crt",
-		"SQL_HA_TLS_CERT":          "/etc/hanzo/tls/ha.crt",
-		"SQL_HA_TLS_KEY":           "/etc/hanzo/tls/ha.key",
+		"QUASAR_TLS_CA":            "/etc/hanzo/tls/ca.crt",
+		"QUASAR_TLS_CERT":          "/etc/hanzo/tls/ha.crt",
+		"QUASAR_TLS_KEY":           "/etc/hanzo/tls/ha.key",
 	}
 	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, []string{"SQL_NODE_ID=sql-0"})
 	if err != nil {
@@ -312,16 +312,16 @@ func TestConfigParsingAndDefaults(t *testing.T) {
 		t.Fatalf("expected default durability financial_sync_strict, got %q", cfg.Durability)
 	}
 	if cfg.Takeover {
-		t.Fatalf("expected default Takeover=false when HANZO_HA_TAKEOVER unset")
+		t.Fatalf("expected default Takeover=false when QUASAR_TAKEOVER unset")
 	}
 
 	// Custom overrides.
-	env["HANZO_HA_ENDPOINTS"] = "10.0.0.1:9182, 10.0.0.2:9182"
-	env["HANZO_HA_LEASE_KEY"] = "/hanzo/ha/pg/custom"
-	env["HANZO_HA_LEASE_TTL"] = "45s"
-	env["HANZO_HA_RENEW_INTERVAL"] = "10s"
-	env["HANZO_HA_TAKEOVER"] = "1"
-	env["HANZO_HA_DURABILITY"] = "standard_async"
+	env["QUASAR_ENDPOINTS"] = "10.0.0.1:9182, 10.0.0.2:9182"
+	env["QUASAR_LEASE_KEY"] = "/hanzo/ha/pg/custom"
+	env["QUASAR_LEASE_TTL"] = "45s"
+	env["QUASAR_RENEW_INTERVAL"] = "10s"
+	env["QUASAR_TAKEOVER"] = "1"
+	env["QUASAR_DURABILITY"] = "standard_async"
 	cfg, err = LoadConfigFromEnv(func(k string) string { return env[k] }, []string{"SQL_NODE_ID=sql-0"})
 	if err != nil {
 		t.Fatalf("unexpected override error: %v", err)
@@ -334,11 +334,11 @@ func TestConfigParsingAndDefaults(t *testing.T) {
 	}
 
 	// Invalid durability rejected.
-	env["HANZO_HA_DURABILITY"] = "yolo_async"
+	env["QUASAR_DURABILITY"] = "yolo_async"
 	if _, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("expected ErrInvalidConfig for invalid durability, got %v", err)
 	}
-	delete(env, "HANZO_HA_DURABILITY")
+	delete(env, "QUASAR_DURABILITY")
 
 	// Kubernetes service-link SQL_PORT="tcp://..." must not override or fail startup.
 	env["SQL_PORT"] = "tcp://10.43.154.159:5432"
@@ -579,7 +579,7 @@ func TestStandbyTakeoverDisabledNeverPromotes(t *testing.T) {
 		t.Fatalf("unexpected error with takeover disabled: %v", err)
 	}
 	if proc.promoteCalls != 0 || sup.Status().Role != RoleStandby {
-		t.Fatalf("standby must not promote when HANZO_HA_TAKEOVER=0; promoteCalls=%d role=%s", proc.promoteCalls, sup.Status().Role)
+		t.Fatalf("standby must not promote when QUASAR_TAKEOVER=0; promoteCalls=%d role=%s", proc.promoteCalls, sup.Status().Role)
 	}
 }
 
@@ -832,9 +832,9 @@ func TestCanonicalSQLDataPlaneAndPQHanzodZAPFailClosed(t *testing.T) {
 
 	// With valid ML-DSA-65 CA + client cert/key, BuildHanzodZAPConfig unconditionally pins TLS 1.3 + MLKEM1024 only.
 	pki := generateMLDSA65PKI(t)
-	env["SQL_HA_TLS_CA"] = pki.caCertPath
-	env["SQL_HA_TLS_CERT"] = pki.clientCertPath
-	env["SQL_HA_TLS_KEY"] = pki.clientKeyPath
+	env["QUASAR_TLS_CA"] = pki.caCertPath
+	env["QUASAR_TLS_CERT"] = pki.clientCertPath
+	env["QUASAR_TLS_KEY"] = pki.clientKeyPath
 	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil)
 	if err != nil {
 		t.Fatalf("LoadConfigFromEnv with Pure-PQ HanzodZAP TLS: %v", err)

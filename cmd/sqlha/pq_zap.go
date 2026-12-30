@@ -115,33 +115,33 @@ func verifyProxyTLSState(st *tls.ConnectionState) error {
 }
 
 // BuildZAPServerTLSConfig builds a strict Pure-PQ mTLS 1.3 server *tls.Config
-// from SQL_ZAP_TLS_* paths (MLKEM1024 + ML-DSA-65 leaf + ML-DSA-65/87 CA +
+// from ZAP_TLS_* paths (MLKEM1024 + ML-DSA-65 leaf + ML-DSA-65/87 CA +
 // RequireAndVerifyClientCert). Fails closed if cert, key, or CA are missing,
 // invalid, or non-ML-DSA-65 — zero hybrid, one-way, or plaintext fallback.
 func BuildZAPServerTLSConfig(cfg Config) (*tls.Config, error) {
 	if strings.TrimSpace(cfg.ZAPTLSCert) == "" || strings.TrimSpace(cfg.ZAPTLSKey) == "" {
-		return nil, fmt.Errorf("%w: SQL_ZAP_TLS_CERT and SQL_ZAP_TLS_KEY are required for Pure-PQ mTLS ZAP listener", ErrInvalidConfig)
+		return nil, fmt.Errorf("%w: ZAP_TLS_CERT and ZAP_TLS_KEY are required for Pure-PQ mTLS ZAP listener", ErrInvalidConfig)
 	}
 	if strings.TrimSpace(cfg.ZAPTLSCA) == "" {
-		return nil, fmt.Errorf("%w: %w: SQL_ZAP_TLS_CA is required for Pure-PQ mTLS ZAP listener (one-way TLS forbidden)", ErrInvalidConfig, transport.ErrPurePQRequired)
+		return nil, fmt.Errorf("%w: %w: ZAP_TLS_CA is required for Pure-PQ mTLS ZAP listener (one-way TLS forbidden)", ErrInvalidConfig, transport.ErrPurePQRequired)
 	}
 	cert, err := tls.LoadX509KeyPair(cfg.ZAPTLSCert, cfg.ZAPTLSKey)
 	if err != nil {
-		return nil, fmt.Errorf("%w: load SQL_ZAP_TLS_CERT/KEY: %v", ErrInvalidConfig, err)
+		return nil, fmt.Errorf("%w: load ZAP_TLS_CERT/KEY: %v", ErrInvalidConfig, err)
 	}
 	certMLDSA, err := certChainIsMLDSA(&cert)
 	if err != nil {
-		return nil, fmt.Errorf("%w: inspect SQL_ZAP_TLS_CERT: %v", ErrInvalidConfig, err)
+		return nil, fmt.Errorf("%w: inspect ZAP_TLS_CERT: %v", ErrInvalidConfig, err)
 	}
 	if !certMLDSA {
-		return nil, fmt.Errorf("%w: %w: SQL_ZAP_TLS_CERT must use FIPS 204 ML-DSA-65 leaf / ML-DSA-65/87 issuer", ErrInvalidConfig, transport.ErrPurePQRequired)
+		return nil, fmt.Errorf("%w: %w: ZAP_TLS_CERT must use FIPS 204 ML-DSA-65 leaf / ML-DSA-65/87 issuer", ErrInvalidConfig, transport.ErrPurePQRequired)
 	}
 	pool, caMLDSA, err := loadCertPoolWithPQCheck(cfg.ZAPTLSCA)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w: load SQL_ZAP_TLS_CA: %v", ErrInvalidConfig, transport.ErrPurePQRequired, err)
+		return nil, fmt.Errorf("%w: %w: load ZAP_TLS_CA: %v", ErrInvalidConfig, transport.ErrPurePQRequired, err)
 	}
 	if !caMLDSA {
-		return nil, fmt.Errorf("%w: %w: SQL_ZAP_TLS_CA must use FIPS 204 ML-DSA-65/87 CA certificates", ErrInvalidConfig, transport.ErrPurePQRequired)
+		return nil, fmt.Errorf("%w: %w: ZAP_TLS_CA must use FIPS 204 ML-DSA-65/87 CA certificates", ErrInvalidConfig, transport.ErrPurePQRequired)
 	}
 	base := &tls.Config{
 		Certificates: []tls.Certificate{cert},
@@ -159,11 +159,11 @@ func BuildZAPServerTLSConfig(cfg Config) (*tls.Config, error) {
 func BuildZAPBackendTLSConfig(cfg Config) (*tls.Config, error) {
 	pair, err := tls.LoadX509KeyPair(cfg.ZAPBackendTLSCert, cfg.ZAPBackendTLSKey)
 	if err != nil {
-		return nil, fmt.Errorf("%w: load SQL_ZAP_BACKEND_TLS_CERT/KEY: %v", ErrInvalidConfig, err)
+		return nil, fmt.Errorf("%w: load ZAP_BACKEND_TLS_CERT/KEY: %v", ErrInvalidConfig, err)
 	}
 	pool, pq, err := loadCertPoolWithPQCheck(cfg.ZAPBackendTLSCA)
 	if err != nil || !pq {
-		return nil, fmt.Errorf("%w: %w: SQL_ZAP_BACKEND_TLS_CA requires ML-DSA-65/87 trust", ErrInvalidConfig, transport.ErrPurePQRequired)
+		return nil, fmt.Errorf("%w: %w: ZAP_BACKEND_TLS_CA requires ML-DSA-65/87 trust", ErrInvalidConfig, transport.ErrPurePQRequired)
 	}
 	return strictBackendTLS(&tls.Config{Certificates: []tls.Certificate{pair}, RootCAs: pool, ServerName: cfg.ZAPBackendServerName})
 }
@@ -257,6 +257,7 @@ func NewPQZAPProxy(cfg PQZAPConfig) (*PQZAPProxy, error) {
 	if strings.TrimSpace(cfg.BackendAddr) == "" {
 		cfg.BackendAddr = defaultZAPBackendAddr
 	}
+	cfg.BackendAddr = stripZAPScheme(cfg.BackendAddr)
 	if cfg.TLSConfig == nil || (len(cfg.TLSConfig.Certificates) == 0 && cfg.TLSConfig.GetCertificate == nil) {
 		return nil, fmt.Errorf("%w: PQ ZAP listener requires a Pure-PQ ML-DSA-65 TLS server certificate (zero plaintext fallback)", ErrInvalidConfig)
 	}

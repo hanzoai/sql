@@ -95,26 +95,25 @@ Provisioning is already declarative and already shipped. Two operator surfaces:
 Declaratively, via a CR (the operator reconciles it) — never `kubectl set image`,
 never hand-rolled. Path C: a `Service` CR with `persistence` (+ `dir_mode` for
 many tenants). Path A: one `SQL`/`ManagedDatabase` CR per isolated tenant. The
-imperative dev/CI counterpart for path A is `pgwire/provision.mjs` (inits a tenant
+imperative dev/CI counterpart for path A is `pgwire/provision.ts` (inits a tenant
 data dir, prints the DATABASE_URL).
 
 ### How it is exposed + how DATABASE_URL reaches a consumer
 
-- **Service DNS**: `<name>.<ns>.svc.cluster.local` (path A pg-wire on `:5432`;
+- **Service DNS**: `<tenant>.sql.zt` (path A pg-wire on `:5432`;
   serviceAliases mint extra Services, e.g. `postgres`). Path C has no network
   endpoint — the file is local to the pod.
 - **DATABASE_URL handoff** mirrors docdb's `MONGO_URI` exactly: the operator does
   **not** inject it. The connection string is synced from KMS via a `KMSSecret` CR
   → k8s Secret → consumer env `DATABASE_URL` `valueFrom.secretKeyRef`. Path C's
   value is a literal `file:/data/<app>.db` (usually just set inline in the CR
-  `env`); path A's value is `postgresql://postgres@<name>.<ns>.svc:5432/postgres?schema=public`.
+  `env`); path A's value is `postgresql://postgres@<tenant>.sql.zt:5432/postgres?schema=public`.
 
 ## Image + tags
 
 - Path A pg-wire endpoint: **`ghcr.io/hanzoai/sql-managed`**, semver tags only
-  (`v0.1.0`, …) — **never `:latest`, never `sha-…`**. Built by CI on
-  `hanzo-build-linux-amd64` via `hanzoai/.github` `docker-build.yml` (linux/amd64).
-  Base `ghcr.io/hanzoai/nodejs:v24.18.0`. See `pgwire/Dockerfile`.
+  (`v0.1.0`, …) — **never `:latest`, never `sha-…`**.
+  Base `oven/bun:1.3.9-slim`. See `pgwire/Dockerfile`.
 - Path C reuses each consuming app's own image + the `hanzoai/replicate` sidecar.
 - `ghcr.io/hanzoai/sql` is hanzo-sql, the shared server, not this product. It
   keeps its own tags and is configured by `bin/reconcile` (see the root `LLM.md`).
@@ -152,7 +151,7 @@ fork's own Postgres, not a structurally-diverged upstream.
    (`operator/src/crd.rs`) and set `65532` in `deploy/sql.yaml`. Until then, host
    the pglite endpoint on the `Service` Kind (has `fsGroup` + `persistence`) or
    run the image as root. Path C is unaffected (uses `Service.fsGroup`).
-2. **Multi-tenant pg-wire router (path A optimization).** `pgwire/server.mjs`
+2. **Multi-tenant pg-wire router (path A optimization).** `pgwire/server.ts`
    serves one tenant per process (proven: enum + `text[]` + `gen_random_uuid`
    roundtrip, `evidence/pgwire-scaffold-smoke.log`). Fronting many tenant files
    from one process (route on the pg-wire startup `database` param → per-tenant
@@ -169,7 +168,7 @@ fork's own Postgres, not a structurally-diverged upstream.
     deploy/service-persistence.example.yaml path C — Service CR with persistence (esign pattern)
     etl/README.md                           pg→SQLite migration recipe + coercion table
     etl/enum-array-parser.patch             the required fix to esign's backfill script
-    pgwire/server.mjs                        path A prototype — pg-wire over pglite (tested)
-    pgwire/provision.mjs                     path A tenant provisioning helper (DATABASE_URL emitter)
+    pgwire/server.ts                         path A prototype — pg-wire over pglite (tested)
+    pgwire/provision.ts                      path A tenant provisioning helper (DATABASE_URL emitter)
     pgwire/{Dockerfile,package.json}         ghcr.io/hanzoai/sql-managed:v0.1.0 (amd64)
     evidence/                                raw prisma / ETL / smoke output backing every claim above

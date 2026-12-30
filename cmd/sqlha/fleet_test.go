@@ -12,13 +12,13 @@ import (
 
 func fleetEnv(p testMLDSA65PKI) map[string]string {
 	return map[string]string{
-		"HANZO_HA_ENDPOINTS": "zap+pq://localhost:9182",
-		"SQL_NODE_ID":        "sql-test", "SQL_ADVERTISE_ADDR": "127.0.0.1:5432",
+		"QUASAR_ENDPOINTS": "zap+pq://localhost:9182",
+		"SQL_NODE_ID":      "sql-test", "SQL_ADVERTISE_ADDR": "127.0.0.1:5432",
 		"SQL_USER": "test", "SQL_REPLICATION_USER": "replicator",
-		"SQL_ZAP_PQ_LISTEN": "127.0.0.1:9651", "SQL_ZAP_TLS_CA": p.caCertPath,
-		"SQL_ZAP_BACKEND_TLS_CERT": p.clientCertPath, "SQL_ZAP_BACKEND_TLS_KEY": p.clientKeyPath,
-		"SQL_ZAP_TLS_CERT": p.serverCertPath, "SQL_ZAP_TLS_KEY": p.serverKeyPath,
-		"SQL_HA_TLS_CA": p.caCertPath, "SQL_HA_TLS_CERT": p.clientCertPath, "SQL_HA_TLS_KEY": p.clientKeyPath,
+		"ZAP_LISTEN": "127.0.0.1:9651", "ZAP_TLS_CA": p.caCertPath,
+		"ZAP_BACKEND_TLS_CERT": p.clientCertPath, "ZAP_BACKEND_TLS_KEY": p.clientKeyPath,
+		"ZAP_TLS_CERT": p.serverCertPath, "ZAP_TLS_KEY": p.serverKeyPath,
+		"QUASAR_TLS_CA": p.caCertPath, "QUASAR_TLS_CERT": p.clientCertPath, "QUASAR_TLS_KEY": p.clientKeyPath,
 	}
 }
 
@@ -46,8 +46,8 @@ func TestZeroConfigDefaultPQTLSDir(t *testing.T) {
 		"SQL_ADVERTISE_ADDR":   "127.0.0.1:5432",
 		"SQL_USER":             "postgres",
 		"SQL_REPLICATION_USER": "replicator",
-		"SQL_ZAP_PQ_LISTEN":    "127.0.0.1:9651",
-		"HANZO_PQ_TLS_DIR":     dir,
+		"ZAP_LISTEN":           "127.0.0.1:9651",
+		"PQ_TLS_DIR":           dir,
 	}
 	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil)
 	if err != nil {
@@ -73,14 +73,18 @@ func TestZeroConfigDefaultPQTLSDir(t *testing.T) {
 }
 
 func TestFleetLoopbackBackend(t *testing.T) {
-	for _, addr := range []string{"127.0.0.1:9652", "127.0.0.2:10000", "[::1]:9652"} {
+	for _, addr := range []string{
+		"127.0.0.1:9652", "127.0.0.2:10000", "[::1]:9652",
+		"zap+pq://127.0.0.1:9652", "zap+purepq://127.0.0.1:9652", "zap+pq://[::1]:9652",
+	} {
 		if !fleetLoopbackBackend(addr) {
 			t.Errorf("rejected loopback backend %q", addr)
 		}
 	}
 	for _, addr := range []string{"", ":9652", "localhost:9652", "sql.svc:9652", "10.0.0.1:9652",
 		"0.0.0.0:9652", "[::]:9652", "[fe80::1]:9652", "[::1%eth0]:9652", "[::ffff:10.0.0.1]:9652",
-		"127.0.0.1", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:sql"} {
+		"127.0.0.1", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:sql",
+		"zap+pq://sql.svc:9652", "zap+pq://10.0.0.1:9652", "http://127.0.0.1:9652"} {
 		if fleetLoopbackBackend(addr) {
 			t.Errorf("accepted unsafe backend %q", addr)
 		}

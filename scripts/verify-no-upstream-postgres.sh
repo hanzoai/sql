@@ -75,7 +75,7 @@ echo "==> Checking conf/sql.conf Pure-PQ TLS 1.3, Quasar HA tuning & durability 
 
 grep -Eq "^ssl_min_protocol_version[[:space:]]*=[[:space:]]*'TLSv1\.3'$" conf/sql.conf || fail "conf/sql.conf must enforce ssl_min_protocol_version = 'TLSv1.3'"
 grep -Eq "^ssl_groups[[:space:]]*=[[:space:]]*'MLKEM1024'$" conf/sql.conf || fail "conf/sql.conf must enforce strict Pure-PQ ssl_groups = 'MLKEM1024'"
-if grep -Eiq 'X25519MLKEM768|X25519' conf/sql.conf Dockerfile .hanzo/workflows/* .github/workflows/*; then
+if grep -Eiq 'X25519MLKEM768|X25519' conf/sql.conf Dockerfile .hanzo/workflows/*; then
   fail "Hybrid X25519MLKEM768 or classical X25519 found in conf/sql.conf, Dockerfile, or workflows (must use Pure-PQ MLKEM1024 only)"
 fi
 

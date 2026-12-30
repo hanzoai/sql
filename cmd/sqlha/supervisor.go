@@ -62,8 +62,8 @@ func sqlDataPlane() adapters.DataPlaneSpec {
 
 var (
 	// ErrPatroniRejected is returned whenever any PATRONI_* environment variable is present.
-	ErrPatroniRejected = errors.New("sqlha: PATRONI_* environment variables are forbidden; Hanzo SQL uses native hanzoai/ha Quasar consensus (SQL_* and HANZO_HA_*)")
-	// ErrInvalidConfig is returned when required SQL_* or HANZO_HA_* configuration is missing or invalid.
+	ErrPatroniRejected = errors.New("sqlha: PATRONI_* environment variables are forbidden; Hanzo SQL uses native hanzoai/ha Quasar consensus (SQL_* and QUASAR_*)")
+	// ErrInvalidConfig is returned when required SQL_*, QUASAR_*, or ZAP_* configuration is missing or invalid.
 	ErrInvalidConfig = errors.New("sqlha: invalid configuration")
 )
 
@@ -77,7 +77,7 @@ const (
 	RoleDemoted Role = "demoted"
 )
 
-// Config holds canonical Hanzo SQL HA configuration loaded strictly from SQL_* and HANZO_HA_* env vars.
+// Config holds canonical Hanzo SQL HA configuration loaded strictly from SQL_*, QUASAR_*, and ZAP_* env vars.
 type Config struct {
 	NodeID              string
 	AdvertiseAddr       string
@@ -101,7 +101,7 @@ type Config struct {
 	Durability    adapters.DurabilityMode
 	HealthAddr    string
 
-	// Native Pure-PQ binary ZAP (:9182) Quasar coordination mTLS 1.3 configuration (SQL_HA_*).
+	// Native Pure-PQ binary ZAP (:9182) Quasar coordination mTLS 1.3 configuration (QUASAR_*).
 	HATLSCert   string
 	HATLSKey    string
 	HATLSCA     string
@@ -109,7 +109,7 @@ type Config struct {
 	HARequirePQ bool
 	HAPurePQ    bool
 
-	// Native Pure-PQ mTLS 1.3 ZAP proxy/listener configuration (SQL_ZAP_*).
+	// Native Pure-PQ mTLS 1.3 ZAP proxy/listener configuration (ZAP_*).
 	ZAPProxyOnly         bool
 	ZAPPQListen          string
 	ZAPBackendAddr       string
@@ -124,7 +124,7 @@ type Config struct {
 	ZAPPurePQ            bool
 }
 
-// LoadConfigFromEnv parses and validates Config from canonical Hanzo env vars.
+// LoadConfigFromEnv parses and validates Config from canonical flat env vars.
 // Any PATRONI_* variable in environ causes an immediate fail-closed error.
 func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, error) {
 	if err := RejectPatroniEnv(environ); err != nil {
@@ -151,37 +151,37 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		Password:             get("SQL_PASSWORD"),
 		ReplicationUser:      get("SQL_REPLICATION_USER"),
 		ReplicationPassword:  get("SQL_REPLICATION_PASSWORD"),
-		HAEndpoints:          splitCSV(defaultIfEmpty(get("HANZO_HA_ENDPOINTS"), defaultHAEndpoints)),
-		LeaseKey:             defaultIfEmpty(get("HANZO_HA_LEASE_KEY"), sqlPlane.LeaseKey),
+		HAEndpoints:          splitCSV(defaultIfEmpty(get("QUASAR_ENDPOINTS"), defaultHAEndpoints)),
+		LeaseKey:             defaultIfEmpty(get("QUASAR_LEASE_KEY"), sqlPlane.LeaseKey),
 		Domain:               sqlPlane.Domain,
-		ServiceName:          defaultIfEmpty(get("HANZO_HA_SERVICE"), defaultHAService),
+		ServiceName:          defaultIfEmpty(get("QUASAR_SERVICE"), defaultHAService),
 		LeaseTTL:             defaultHALeaseTTL,
 		RenewInterval:        defaultHARenewEvery,
 		Takeover:             false,
 		Durability:           adapters.FinancialSyncStrict,
-		HealthAddr:           defaultIfEmpty(get("HANZO_HA_HEALTH_ADDR"), defaultHAHealthAddr),
-		HATLSCert:            get("SQL_HA_TLS_CERT"),
-		HATLSKey:             get("SQL_HA_TLS_KEY"),
-		HATLSCA:              get("SQL_HA_TLS_CA"),
-		HATLSServer:          get("SQL_HA_TLS_SERVER_NAME"),
+		HealthAddr:           defaultIfEmpty(get("QUASAR_HEALTH_ADDR"), defaultHAHealthAddr),
+		HATLSCert:            get("QUASAR_TLS_CERT"),
+		HATLSKey:             get("QUASAR_TLS_KEY"),
+		HATLSCA:              get("QUASAR_TLS_CA"),
+		HATLSServer:          get("QUASAR_TLS_SERVER_NAME"),
 		HARequirePQ:          true,
 		HAPurePQ:             true,
-		ZAPPQListen:          get("SQL_ZAP_PQ_LISTEN"),
-		ZAPBackendAddr:       defaultIfEmpty(get("SQL_ZAP_BACKEND_ADDR"), defaultZAPBackendAddr),
-		ZAPBackendTLSCert:    get("SQL_ZAP_BACKEND_TLS_CERT"),
-		ZAPBackendTLSKey:     get("SQL_ZAP_BACKEND_TLS_KEY"),
-		ZAPBackendTLSCA:      get("SQL_ZAP_BACKEND_TLS_CA"),
-		ZAPBackendServerName: get("SQL_ZAP_BACKEND_SERVER_NAME"),
-		ZAPTLSCert:           defaultIfEmpty(get("SQL_ZAP_TLS_CERT"), get("HANZO_ZAP_TLS_CERT")),
-		ZAPTLSKey:            defaultIfEmpty(get("SQL_ZAP_TLS_KEY"), get("HANZO_ZAP_TLS_KEY")),
-		ZAPTLSCA:             defaultIfEmpty(get("SQL_ZAP_TLS_CA"), get("HANZO_ZAP_TLS_CA")),
+		ZAPPQListen:          get("ZAP_LISTEN"),
+		ZAPBackendAddr:       stripZAPScheme(defaultIfEmpty(get("ZAP_BACKEND_ADDR"), defaultZAPBackendAddr)),
+		ZAPBackendTLSCert:    get("ZAP_BACKEND_TLS_CERT"),
+		ZAPBackendTLSKey:     get("ZAP_BACKEND_TLS_KEY"),
+		ZAPBackendTLSCA:      get("ZAP_BACKEND_TLS_CA"),
+		ZAPBackendServerName: get("ZAP_BACKEND_SERVER_NAME"),
+		ZAPTLSCert:           get("ZAP_TLS_CERT"),
+		ZAPTLSKey:            get("ZAP_TLS_KEY"),
+		ZAPTLSCA:             get("ZAP_TLS_CA"),
 		ZAPRequireClientCert: true,
 		ZAPPurePQ:            true,
 	}
 
 	// Canonical zero-config PQ-TLS bundle auto-load from /etc/hanzo/pq-zap-tls
-	// (overridable via HANZO_PQ_TLS_DIR or explicit per-file env vars).
-	explicitTLSDir := get("HANZO_PQ_TLS_DIR")
+	// (overridable via PQ_TLS_DIR or explicit per-file env vars).
+	explicitTLSDir := get("PQ_TLS_DIR")
 	tlsDir := defaultIfEmpty(explicitTLSDir, defaultPQTLSPath)
 	if explicitTLSDir != "" || tlsBundleExists(tlsDir) {
 		if cfg.HATLSCert == "" && cfg.HATLSKey == "" && cfg.HATLSCA == "" {
@@ -203,15 +203,15 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 	if cfg.ZAPBackendServerName == "" {
 		cfg.ZAPBackendServerName, _, _ = net.SplitHostPort(cfg.ZAPBackendAddr)
 	}
-	if rawProxyOnly := get("SQL_ZAP_PROXY_ONLY"); rawProxyOnly != "" {
+	if rawProxyOnly := get("ZAP_PROXY_ONLY"); rawProxyOnly != "" {
 		b, err := parseBool(rawProxyOnly)
 		if err != nil {
-			return Config{}, fmt.Errorf("%w: invalid SQL_ZAP_PROXY_ONLY %q", ErrInvalidConfig, rawProxyOnly)
+			return Config{}, fmt.Errorf("%w: invalid ZAP_PROXY_ONLY %q", ErrInvalidConfig, rawProxyOnly)
 		}
 		cfg.ZAPProxyOnly = b
 		if b {
 			if cfg.ZAPPQListen == "" {
-				cfg.ZAPPQListen = defaultIfEmpty(get("SQL_ZAP_LISTEN"), ":9651")
+				cfg.ZAPPQListen = ":9651"
 			}
 			// Standalone proxy mode enforces Pure-PQ mTLS 1.3 unconditionally by default.
 			cfg.ZAPPurePQ = true
@@ -226,33 +226,33 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		}
 		cfg.Port = p
 	}
-	if rawTTL := get("HANZO_HA_LEASE_TTL"); rawTTL != "" {
+	if rawTTL := get("QUASAR_LEASE_TTL"); rawTTL != "" {
 		d, err := time.ParseDuration(rawTTL)
 		if err != nil || d <= 0 {
-			return Config{}, fmt.Errorf("%w: invalid HANZO_HA_LEASE_TTL %q", ErrInvalidConfig, rawTTL)
+			return Config{}, fmt.Errorf("%w: invalid QUASAR_LEASE_TTL %q", ErrInvalidConfig, rawTTL)
 		}
 		cfg.LeaseTTL = d
 	}
-	if rawRenew := get("HANZO_HA_RENEW_INTERVAL"); rawRenew != "" {
+	if rawRenew := get("QUASAR_RENEW_INTERVAL"); rawRenew != "" {
 		d, err := time.ParseDuration(rawRenew)
 		if err != nil || d <= 0 {
-			return Config{}, fmt.Errorf("%w: invalid HANZO_HA_RENEW_INTERVAL %q", ErrInvalidConfig, rawRenew)
+			return Config{}, fmt.Errorf("%w: invalid QUASAR_RENEW_INTERVAL %q", ErrInvalidConfig, rawRenew)
 		}
 		cfg.RenewInterval = d
 	}
-	if rawTakeover := get("HANZO_HA_TAKEOVER"); rawTakeover != "" {
+	if rawTakeover := get("QUASAR_TAKEOVER"); rawTakeover != "" {
 		b, err := parseBool(rawTakeover)
 		if err != nil {
-			return Config{}, fmt.Errorf("%w: invalid HANZO_HA_TAKEOVER %q", ErrInvalidConfig, rawTakeover)
+			return Config{}, fmt.Errorf("%w: invalid QUASAR_TAKEOVER %q", ErrInvalidConfig, rawTakeover)
 		}
 		cfg.Takeover = b
 	}
-	if rawDur := get("HANZO_HA_DURABILITY"); rawDur != "" {
+	if rawDur := get("QUASAR_DURABILITY"); rawDur != "" {
 		switch adapters.DurabilityMode(rawDur) {
 		case adapters.FinancialSyncStrict, adapters.StandardAsync:
 			cfg.Durability = adapters.DurabilityMode(rawDur)
 		default:
-			return Config{}, fmt.Errorf("%w: invalid HANZO_HA_DURABILITY %q (want %q or %q)",
+			return Config{}, fmt.Errorf("%w: invalid QUASAR_DURABILITY %q (want %q or %q)",
 				ErrInvalidConfig, rawDur, adapters.FinancialSyncStrict, adapters.StandardAsync)
 		}
 	}
@@ -285,21 +285,21 @@ func RejectPatroniEnv(environ []string) error {
 func (c Config) Validate() error {
 	if c.ZAPProxyOnly || c.ZAPPQListen != "" {
 		if !fleetLoopbackBackend(c.ZAPBackendAddr) {
-			return fmt.Errorf("%w: SQL_ZAP_BACKEND_ADDR requires a numeric loopback IP and port", ErrInvalidConfig)
+			return fmt.Errorf("%w: ZAP_BACKEND_ADDR requires a numeric loopback IP and port", ErrInvalidConfig)
 		}
 		if c.ZAPBackendTLSCert == "" || c.ZAPBackendTLSKey == "" || c.ZAPBackendTLSCA == "" || strings.TrimSpace(c.ZAPBackendServerName) == "" {
-			return fmt.Errorf("%w: proxy requires SQL_ZAP_BACKEND_TLS_CERT/KEY (client.crt/client.key), backend CA and verified server name", ErrInvalidConfig)
+			return fmt.Errorf("%w: proxy requires ZAP_BACKEND_TLS_CERT/KEY (client.crt/client.key), backend CA and verified server name", ErrInvalidConfig)
 		}
 	}
 	if c.ZAPProxyOnly {
 		if strings.TrimSpace(c.ZAPPQListen) == "" {
-			return fmt.Errorf("%w: SQL_ZAP_PROXY_ONLY requires SQL_ZAP_PQ_LISTEN or SQL_ZAP_LISTEN", ErrInvalidConfig)
+			return fmt.Errorf("%w: ZAP_PROXY_ONLY requires ZAP_LISTEN", ErrInvalidConfig)
 		}
 		if c.ZAPTLSCert == "" || c.ZAPTLSKey == "" {
-			return fmt.Errorf("%w: SQL_ZAP_PROXY_ONLY requires SQL_ZAP_TLS_CERT/KEY or HANZO_ZAP_TLS_CERT/KEY (zero plaintext fallback)", ErrInvalidConfig)
+			return fmt.Errorf("%w: ZAP_PROXY_ONLY requires ZAP_TLS_CERT and ZAP_TLS_KEY (zero plaintext fallback)", ErrInvalidConfig)
 		}
 		if c.ZAPTLSCA == "" {
-			return fmt.Errorf("%w: SQL_ZAP_PROXY_ONLY requires SQL_ZAP_TLS_CA or HANZO_ZAP_TLS_CA for mutual Pure-PQ TLS (one-way TLS forbidden)", ErrInvalidConfig)
+			return fmt.Errorf("%w: ZAP_PROXY_ONLY requires ZAP_TLS_CA for mutual Pure-PQ TLS (one-way TLS forbidden)", ErrInvalidConfig)
 		}
 		return nil
 	}
@@ -316,34 +316,34 @@ func (c Config) Validate() error {
 		return fmt.Errorf("%w: SQL_REPLICATION_USER is required", ErrInvalidConfig)
 	}
 	if len(c.HAEndpoints) == 0 {
-		return fmt.Errorf("%w: HANZO_HA_ENDPOINTS must not be empty", ErrInvalidConfig)
+		return fmt.Errorf("%w: QUASAR_ENDPOINTS must not be empty", ErrInvalidConfig)
 	}
 	if strings.TrimSpace(c.LeaseKey) == "" {
-		return fmt.Errorf("%w: HANZO_HA_LEASE_KEY must not be empty", ErrInvalidConfig)
+		return fmt.Errorf("%w: QUASAR_LEASE_KEY must not be empty", ErrInvalidConfig)
 	}
 	if c.LeaseTTL <= 0 {
-		return fmt.Errorf("%w: HANZO_HA_LEASE_TTL must be positive", ErrInvalidConfig)
+		return fmt.Errorf("%w: QUASAR_LEASE_TTL must be positive", ErrInvalidConfig)
 	}
 	if c.RenewInterval <= 0 || c.RenewInterval >= c.LeaseTTL {
-		return fmt.Errorf("%w: HANZO_HA_RENEW_INTERVAL (%s) must be > 0 and < HANZO_HA_LEASE_TTL (%s)",
+		return fmt.Errorf("%w: QUASAR_RENEW_INTERVAL (%s) must be > 0 and < QUASAR_LEASE_TTL (%s)",
 			ErrInvalidConfig, c.RenewInterval, c.LeaseTTL)
 	}
 	if c.Durability != adapters.FinancialSyncStrict && c.Durability != adapters.StandardAsync {
-		return fmt.Errorf("%w: unsupported HANZO_HA_DURABILITY %q", ErrInvalidConfig, c.Durability)
+		return fmt.Errorf("%w: unsupported QUASAR_DURABILITY %q", ErrInvalidConfig, c.Durability)
 	}
 	if (c.HATLSCert != "") != (c.HATLSKey != "") {
-		return fmt.Errorf("%w: SQL_HA_TLS_CERT and SQL_HA_TLS_KEY must both be set", ErrInvalidConfig)
+		return fmt.Errorf("%w: QUASAR_TLS_CERT and QUASAR_TLS_KEY must both be set", ErrInvalidConfig)
 	}
 	if c.HATLSCert == "" || c.HATLSKey == "" || c.HATLSCA == "" {
-		return fmt.Errorf("%w: %w: Pure-PQ mTLS 1.3 requires SQL_HA_TLS_CA, SQL_HA_TLS_CERT, and SQL_HA_TLS_KEY",
+		return fmt.Errorf("%w: %w: Pure-PQ mTLS 1.3 requires QUASAR_TLS_CA, QUASAR_TLS_CERT, and QUASAR_TLS_KEY",
 			ErrInvalidConfig, ErrPQConfigRequired)
 	}
 	if (c.ZAPTLSCert != "") != (c.ZAPTLSKey != "") {
-		return fmt.Errorf("%w: SQL_ZAP_TLS_CERT and SQL_ZAP_TLS_KEY must both be set", ErrInvalidConfig)
+		return fmt.Errorf("%w: ZAP_TLS_CERT and ZAP_TLS_KEY must both be set", ErrInvalidConfig)
 	}
 	if c.ZAPPQListen != "" {
 		if c.ZAPTLSCert == "" || c.ZAPTLSKey == "" || c.ZAPTLSCA == "" {
-			return fmt.Errorf("%w: SQL_ZAP_PQ_LISTEN requires SQL_ZAP_TLS_CERT, SQL_ZAP_TLS_KEY, and SQL_ZAP_TLS_CA (zero plaintext or one-way TLS fallback)", ErrInvalidConfig)
+			return fmt.Errorf("%w: ZAP_LISTEN requires ZAP_TLS_CERT, ZAP_TLS_KEY, and ZAP_TLS_CA (zero plaintext or one-way TLS fallback)", ErrInvalidConfig)
 		}
 	}
 	return nil
@@ -355,31 +355,31 @@ func (c Config) Validate() error {
 // Fails closed if cert, key, or CA are missing or non-ML-DSA-65.
 func BuildHanzodZAPConfig(cfg Config) (HanzodZAPStoreConfig, error) {
 	if (cfg.HATLSCert != "") != (cfg.HATLSKey != "") {
-		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: SQL_HA_TLS_CERT and SQL_HA_TLS_KEY must both be set", ErrInvalidConfig)
+		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: QUASAR_TLS_CERT and QUASAR_TLS_KEY must both be set", ErrInvalidConfig)
 	}
 	if cfg.HATLSCert == "" || cfg.HATLSKey == "" || cfg.HATLSCA == "" {
-		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: %w: Pure-PQ mTLS 1.3 requires SQL_HA_TLS_CA, SQL_HA_TLS_CERT, and SQL_HA_TLS_KEY",
+		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: %w: Pure-PQ mTLS 1.3 requires QUASAR_TLS_CA, QUASAR_TLS_CERT, and QUASAR_TLS_KEY",
 			ErrInvalidConfig, ErrPQConfigRequired)
 	}
 	cert, err := tls.LoadX509KeyPair(cfg.HATLSCert, cfg.HATLSKey)
 	if err != nil {
-		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: load SQL_HA_TLS_CERT/KEY: %v", ErrInvalidConfig, err)
+		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: load QUASAR_TLS_CERT/KEY: %v", ErrInvalidConfig, err)
 	}
 	certMLDSA, err := certChainIsMLDSA(&cert)
 	if err != nil {
-		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: inspect SQL_HA_TLS_CERT: %v", ErrInvalidConfig, err)
+		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: inspect QUASAR_TLS_CERT: %v", ErrInvalidConfig, err)
 	}
 	if !certMLDSA {
-		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: %w: %w: SQL_HA_TLS_CERT must use FIPS 204 ML-DSA-65 leaf / ML-DSA-65/87 issuer",
+		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: %w: %w: QUASAR_TLS_CERT must use FIPS 204 ML-DSA-65 leaf / ML-DSA-65/87 issuer",
 			ErrInvalidConfig, transport.ErrPurePQRequired, ErrNonPQCertificate)
 	}
 	pool, caMLDSA, err := loadCertPoolWithPQCheck(cfg.HATLSCA)
 	if err != nil {
-		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: %w: %w: load SQL_HA_TLS_CA: %v",
+		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: %w: %w: load QUASAR_TLS_CA: %v",
 			ErrInvalidConfig, transport.ErrPurePQRequired, ErrNonPQCertificate, err)
 	}
 	if !caMLDSA {
-		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: %w: %w: SQL_HA_TLS_CA must use FIPS 204 ML-DSA-65/87 CA certificates",
+		return HanzodZAPStoreConfig{}, fmt.Errorf("%w: %w: %w: QUASAR_TLS_CA must use FIPS 204 ML-DSA-65/87 CA certificates",
 			ErrInvalidConfig, transport.ErrPurePQRequired, ErrNonPQCertificate)
 	}
 	baseTLS := &tls.Config{
@@ -996,10 +996,10 @@ func (s *Supervisor) rejoinDemotedAsStandby(ctx context.Context, primary lease.W
 }
 
 // handleExpiredLease participates in highest-LSN candidate selection and Quasar CAS takeover
-// ONLY when HANZO_HA_TAKEOVER=1. It strictly acquires the Quasar CAS lease BEFORE calling pg_ctl promote.
+// ONLY when QUASAR_TAKEOVER=1. It strictly acquires the Quasar CAS lease BEFORE calling pg_ctl promote.
 func (s *Supervisor) handleExpiredLease(ctx context.Context, rec lease.Record, now time.Time) error {
 	if !s.cfg.Takeover {
-		s.logger.Info("writer lease expired; HANZO_HA_TAKEOVER is disabled, remaining non-primary",
+		s.logger.Info("writer lease expired; QUASAR_TAKEOVER is disabled, remaining non-primary",
 			"node", s.cfg.NodeID, "expired_owner", rec.Lease.Node, "epoch", rec.Lease.Epoch)
 		return nil
 	}

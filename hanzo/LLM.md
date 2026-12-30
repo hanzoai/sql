@@ -20,12 +20,12 @@ Canonical environment variables (`PATRONI_*` variables are explicitly rejected):
 - `SQL_ADVERTISE_ADDR` (required): reachable `host:port` for replication/clients
 - `SQL_DATA` (default `/var/lib/postgresql/data/pgdata`)
 - `SQL_USER`, `SQL_DB`, `SQL_PASSWORD`, `SQL_REPLICATION_USER`, `SQL_REPLICATION_PASSWORD`
-- `HANZO_HA_ENDPOINTS` (default `127.0.0.1:2379` — local `hanzod` Quasar consensus)
-- `HANZO_HA_LEASE_KEY` (default `/hanzo/ha/pg/writer`)
-- `HANZO_HA_LEASE_TTL` (default `30s`)
-- `HANZO_HA_RENEW_INTERVAL` (default `5s`)
-- `HANZO_HA_TAKEOVER` (`1` to enable highest-LSN automatic standby promotion after Quasar CAS win)
-- `HANZO_HA_DURABILITY` (`financial_sync_strict` | `standard_async`, default `financial_sync_strict`)
+- `QUASAR_ENDPOINTS` (default `127.0.0.1:9182` — local `hanzod` Quasar consensus over Pure-PQ ZAP)
+- `QUASAR_LEASE_KEY` (default `/hanzo/ha/pg/writer`)
+- `QUASAR_LEASE_TTL` (default `30s`)
+- `QUASAR_RENEW_INTERVAL` (default `5s`)
+- `QUASAR_TAKEOVER` (`1` to enable highest-LSN automatic standby promotion after Quasar CAS win)
+- `QUASAR_DURABILITY` (`financial_sync_strict` | `standard_async`, default `financial_sync_strict`)
 
 Init script `docker-entrypoint-initdb.d/02-hanzo-ha-fence.sql` installs `hanzo_ha_fence` and `hanzo_ha_assert_writer_epoch(p_service, p_expected_epoch)` for mutation-boundary epoch checks, and `conf/postgresql.conf` enables `wal_log_hints = on`, `hot_standby = on`, `synchronous_commit = on`, `max_wal_senders = 10`, `max_replication_slots = 10`, and `wal_keep_size = '1GB'`.
 
@@ -111,9 +111,8 @@ max_parallel_maintenance_workers = 4
 ## Docker Compose
 
 See `hanzo/compose.yml` for local development with:
-- `ghcr.io/hanzoai/sql:19.0.2` (source-built PostgreSQL 19 fork on `debian:bookworm-slim`, canonical `SQL_*` env vars)
-- pgAdmin for management
-- PostGIS, pgvector, pg_cron, pg_documentdb, `zap_fdw`, and `hanzo_iam` pre-installed
+- `ghcr.io/hanzoai/sql:19.0.4` (source-built PostgreSQL 19 fork on `ubuntu:26.04`, canonical `SQL_*` env vars)
+- PostGIS, pgvector, pg_cron, `zap_fdw`, and `hanzo_iam` pre-installed
 
 ## Related Repositories
 

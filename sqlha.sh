@@ -8,7 +8,7 @@
 #   - Highest-LSN deterministic standby promotion ONLY after Quasar CAS lease win
 #   - Automatic rewind rejoin for demoted primaries
 #
-# Only canonical SQL_* and HANZO_HA_* environment variables are accepted.
+# Only canonical SQL_*, QUASAR_*, and ZAP_* environment variables are accepted.
 set -eu
 
 : "${SQL_NODE_ID:?SQL_NODE_ID is required}"
@@ -20,11 +20,11 @@ set -eu
 : "${SQL_REPLICATION_PASSWORD:?SQL_REPLICATION_PASSWORD is required}"
 
 export SQL_DATA="${SQL_DATA:-/var/lib/postgresql/data/pgdata}"
-export HANZO_HA_ENDPOINTS="${HANZO_HA_ENDPOINTS:-127.0.0.1:9182}"
-export HANZO_HA_LEASE_KEY="${HANZO_HA_LEASE_KEY:-/hanzo/ha/pg/writer}"
-export HANZO_HA_LEASE_TTL="${HANZO_HA_LEASE_TTL:-30s}"
-export HANZO_HA_RENEW_INTERVAL="${HANZO_HA_RENEW_INTERVAL:-5s}"
-export HANZO_HA_DURABILITY="${HANZO_HA_DURABILITY:-financial_sync_strict}"
+export QUASAR_ENDPOINTS="${QUASAR_ENDPOINTS:-127.0.0.1:9182}"
+export QUASAR_LEASE_KEY="${QUASAR_LEASE_KEY:-/hanzo/ha/pg/writer}"
+export QUASAR_LEASE_TTL="${QUASAR_LEASE_TTL:-30s}"
+export QUASAR_RENEW_INTERVAL="${QUASAR_RENEW_INTERVAL:-5s}"
+export QUASAR_DURABILITY="${QUASAR_DURABILITY:-financial_sync_strict}"
 
 SQL_RUN_USER="${SQL_RUN_USER:-sql}"
 

@@ -207,10 +207,10 @@ func TestPQZAPConfigFailFastWithoutTLS(t *testing.T) {
 		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
 		"SQL_USER":             "hanzo",
 		"SQL_REPLICATION_USER": "replicator",
-		"SQL_ZAP_PQ_LISTEN":    "127.0.0.1:9651",
+		"ZAP_LISTEN":           "127.0.0.1:9651",
 	}
 	if _, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("expected fail-closed ErrInvalidConfig when SQL_ZAP_PQ_LISTEN set without TLS cert/key, got %v", err)
+		t.Fatalf("expected fail-closed ErrInvalidConfig when ZAP_LISTEN set without TLS cert/key, got %v", err)
 	}
 
 	// NewPQZAPProxy also rejects missing TLSConfig or missing certificate.
@@ -254,19 +254,19 @@ func TestPQZAPProxyPrimaryPositiveAndGracefulDrain(t *testing.T) {
 	}
 
 	env := map[string]string{
-		"SQL_NODE_ID":              "sql-0",
-		"SQL_ADVERTISE_ADDR":       "10.0.0.10:5432",
-		"SQL_USER":                 "hanzo",
-		"SQL_REPLICATION_USER":     "replicator",
-		"SQL_HA_TLS_CA":            pki.caCertPath,
-		"SQL_HA_TLS_CERT":          pki.clientCertPath,
-		"SQL_HA_TLS_KEY":           pki.clientKeyPath,
-		"SQL_ZAP_PQ_LISTEN":        "127.0.0.1:0",
-		"SQL_ZAP_BACKEND_TLS_CERT": pki.clientCertPath, "SQL_ZAP_BACKEND_TLS_KEY": pki.clientKeyPath,
-		"SQL_ZAP_BACKEND_ADDR": backendAddr,
-		"SQL_ZAP_TLS_CERT":     pki.serverCertPath,
-		"SQL_ZAP_TLS_KEY":      pki.serverKeyPath,
-		"SQL_ZAP_TLS_CA":       pki.caCertPath,
+		"SQL_NODE_ID":          "sql-0",
+		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
+		"SQL_USER":             "hanzo",
+		"SQL_REPLICATION_USER": "replicator",
+		"QUASAR_TLS_CA":        pki.caCertPath,
+		"QUASAR_TLS_CERT":      pki.clientCertPath,
+		"QUASAR_TLS_KEY":       pki.clientKeyPath,
+		"ZAP_LISTEN":           "127.0.0.1:0",
+		"ZAP_BACKEND_TLS_CERT": pki.clientCertPath, "ZAP_BACKEND_TLS_KEY": pki.clientKeyPath,
+		"ZAP_BACKEND_ADDR": "zap+pq://" + backendAddr,
+		"ZAP_TLS_CERT":     pki.serverCertPath,
+		"ZAP_TLS_KEY":      pki.serverKeyPath,
+		"ZAP_TLS_CA":       pki.caCertPath,
 	}
 	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil)
 	if err != nil {
@@ -669,21 +669,21 @@ func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndHanzodZAP(t *testing.T) {
 		t.Fatalf("ReconcileOnce primary bootstrap: %v", err)
 	}
 
-	// 1. Auto-detect Pure-PQ on ML-DSA-65 certs (even without SQL_ZAP_PURE_PQ / SQL_HA_PURE_PQ set).
+	// 1. Auto-detect Pure-PQ on ML-DSA-65 certs (even without ZAP_PURE_PQ / QUASAR_PURE_PQ set).
 	env := map[string]string{
-		"SQL_NODE_ID":              "sql-pure-0",
-		"SQL_ADVERTISE_ADDR":       "10.0.0.10:5432",
-		"SQL_USER":                 "hanzo",
-		"SQL_REPLICATION_USER":     "replicator",
-		"SQL_ZAP_PQ_LISTEN":        "127.0.0.1:0",
-		"SQL_ZAP_BACKEND_TLS_CERT": pki.clientCertPath, "SQL_ZAP_BACKEND_TLS_KEY": pki.clientKeyPath,
-		"SQL_ZAP_BACKEND_ADDR": backendAddr,
-		"SQL_ZAP_TLS_CERT":     pki.serverCertPath,
-		"SQL_ZAP_TLS_KEY":      pki.serverKeyPath,
-		"SQL_ZAP_TLS_CA":       pki.caCertPath,
-		"SQL_HA_TLS_CA":        pki.caCertPath,
-		"SQL_HA_TLS_CERT":      pki.clientCertPath,
-		"SQL_HA_TLS_KEY":       pki.clientKeyPath,
+		"SQL_NODE_ID":          "sql-pure-0",
+		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
+		"SQL_USER":             "hanzo",
+		"SQL_REPLICATION_USER": "replicator",
+		"ZAP_LISTEN":           "127.0.0.1:0",
+		"ZAP_BACKEND_TLS_CERT": pki.clientCertPath, "ZAP_BACKEND_TLS_KEY": pki.clientKeyPath,
+		"ZAP_BACKEND_ADDR": backendAddr,
+		"ZAP_TLS_CERT":     pki.serverCertPath,
+		"ZAP_TLS_KEY":      pki.serverKeyPath,
+		"ZAP_TLS_CA":       pki.caCertPath,
+		"QUASAR_TLS_CA":    pki.caCertPath,
+		"QUASAR_TLS_CERT":  pki.clientCertPath,
+		"QUASAR_TLS_KEY":   pki.clientKeyPath,
 	}
 	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil)
 	if err != nil {
@@ -834,18 +834,18 @@ func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndHanzodZAP(t *testing.T) {
 	}
 
 	badZAPEnv := map[string]string{
-		"SQL_NODE_ID":              "sql-bad",
-		"SQL_ADVERTISE_ADDR":       "10.0.0.10:5432",
-		"SQL_USER":                 "hanzo",
-		"SQL_REPLICATION_USER":     "replicator",
-		"SQL_HA_TLS_CA":            pki.caCertPath,
-		"SQL_HA_TLS_CERT":          pki.clientCertPath,
-		"SQL_HA_TLS_KEY":           pki.clientKeyPath,
-		"SQL_ZAP_PQ_LISTEN":        "127.0.0.1:0",
-		"SQL_ZAP_BACKEND_TLS_CERT": pki.clientCertPath, "SQL_ZAP_BACKEND_TLS_KEY": pki.clientKeyPath,
-		"SQL_ZAP_TLS_CERT": ecdsaPKI.serverCertPath,
-		"SQL_ZAP_TLS_KEY":  ecdsaPKI.serverKeyPath,
-		"SQL_ZAP_TLS_CA":   ecdsaPKI.caCertPath,
+		"SQL_NODE_ID":          "sql-bad",
+		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
+		"SQL_USER":             "hanzo",
+		"SQL_REPLICATION_USER": "replicator",
+		"QUASAR_TLS_CA":        pki.caCertPath,
+		"QUASAR_TLS_CERT":      pki.clientCertPath,
+		"QUASAR_TLS_KEY":       pki.clientKeyPath,
+		"ZAP_LISTEN":           "127.0.0.1:0",
+		"ZAP_BACKEND_TLS_CERT": pki.clientCertPath, "ZAP_BACKEND_TLS_KEY": pki.clientKeyPath,
+		"ZAP_TLS_CERT": ecdsaPKI.serverCertPath,
+		"ZAP_TLS_KEY":  ecdsaPKI.serverKeyPath,
+		"ZAP_TLS_CA":   ecdsaPKI.caCertPath,
 	}
 	badZAPCfg, err := LoadConfigFromEnv(func(k string) string { return badZAPEnv[k] }, nil)
 	if err != nil {
@@ -891,9 +891,9 @@ func TestPurePQ_MLKEM1024_MLDSA65_mTLS_ProxyAndHanzodZAP(t *testing.T) {
 		"SQL_ADVERTISE_ADDR":   "10.0.0.10:5432",
 		"SQL_USER":             "hanzo",
 		"SQL_REPLICATION_USER": "replicator",
-		"SQL_HA_TLS_CA":        ecdsaPKI.caCertPath,
-		"SQL_HA_TLS_CERT":      ecdsaPKI.clientCertPath,
-		"SQL_HA_TLS_KEY":       ecdsaPKI.clientKeyPath,
+		"QUASAR_TLS_CA":        ecdsaPKI.caCertPath,
+		"QUASAR_TLS_CERT":      ecdsaPKI.clientCertPath,
+		"QUASAR_TLS_KEY":       ecdsaPKI.clientKeyPath,
 	}
 	ecdsaHACfg, err := LoadConfigFromEnv(func(k string) string { return ecdsaHAEnv[k] }, nil)
 	if err != nil {
@@ -922,19 +922,18 @@ func TestFleetEnvBuilders(t *testing.T) {
 	if cfg.ZAPBackendAddr != "127.0.0.1:9652" {
 		t.Fatalf("unexpected default backend %q", cfg.ZAPBackendAddr)
 	}
-	env["SQL_ZAP_BACKEND_ADDR"] = "sql.svc:9652"
+	env["ZAP_BACKEND_ADDR"] = "sql.svc:9652"
 	if _, err := LoadConfigFromEnv(get, nil); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("allowed remote plaintext backend: %v", err)
 	}
-	delete(env, "SQL_ZAP_BACKEND_ADDR")
-	// Legacy PQ-toggle env vars are ignored: Pure-PQ mTLS 1.3 remains unconditionally enabled.
+	delete(env, "ZAP_BACKEND_ADDR")
+	// PQ-toggle env vars are ignored: Pure-PQ mTLS 1.3 remains unconditionally enabled.
 	for _, flag := range []string{
-		"HANZO_PQ_CRYPTO_SUITE",
-		"SQL_ZAP_REQUIRE_CLIENT_CERT",
-		"SQL_ZAP_PURE_PQ",
-		"SQL_HA_PURE_PQ",
-		"HANZO_HA_PURE_PQ",
-		"SQL_HA_REQUIRE_PQ",
+		"PQ_CRYPTO_SUITE",
+		"ZAP_REQUIRE_CLIENT_CERT",
+		"ZAP_PURE_PQ",
+		"QUASAR_PURE_PQ",
+		"QUASAR_REQUIRE_PQ",
 	} {
 		env[flag] = "false"
 		gotCfg, err := LoadConfigFromEnv(get, nil)
@@ -950,14 +949,14 @@ func TestFleetEnvBuilders(t *testing.T) {
 
 func TestLoadConfig_ZAPProxyOnlyMode(t *testing.T) {
 	pki := generateMLDSA65PKI(t)
-	// Zero opt-in PQ flags needed: SQL_ZAP_PROXY_ONLY unconditionally enforces Pure-PQ mTLS 1.3.
+	// Zero opt-in PQ flags needed: ZAP_PROXY_ONLY unconditionally enforces Pure-PQ mTLS 1.3.
 	env := map[string]string{
-		"SQL_ZAP_PROXY_ONLY":       "true",
-		"SQL_ZAP_BACKEND_TLS_CERT": pki.clientCertPath, "SQL_ZAP_BACKEND_TLS_KEY": pki.clientKeyPath,
-		"SQL_ZAP_LISTEN":     ":9651",
-		"HANZO_ZAP_TLS_CERT": pki.serverCertPath,
-		"HANZO_ZAP_TLS_KEY":  pki.serverKeyPath,
-		"HANZO_ZAP_TLS_CA":   pki.caCertPath,
+		"ZAP_PROXY_ONLY":       "true",
+		"ZAP_BACKEND_TLS_CERT": pki.clientCertPath, "ZAP_BACKEND_TLS_KEY": pki.clientKeyPath,
+		"ZAP_LISTEN":   ":9651",
+		"ZAP_TLS_CERT": pki.serverCertPath,
+		"ZAP_TLS_KEY":  pki.serverKeyPath,
+		"ZAP_TLS_CA":   pki.caCertPath,
 	}
 	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil)
 	if err != nil {
@@ -975,7 +974,7 @@ func TestLoadConfig_ZAPProxyOnlyMode(t *testing.T) {
 	}
 
 	// Missing certs in proxy-only mode MUST fail closed.
-	delete(env, "HANZO_ZAP_TLS_CERT")
+	delete(env, "ZAP_TLS_CERT")
 	if _, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("expected ErrInvalidConfig when certs missing in proxy-only mode, got %v", err)
 	}
@@ -999,15 +998,15 @@ func TestProxyBackendFailClosed(t *testing.T) {
 	p := generateMLDSA65PKI(t)
 	env := fleetEnv(p)
 	get := func(k string) string { return env[k] }
-	delete(env, "SQL_ZAP_BACKEND_TLS_KEY")
+	delete(env, "ZAP_BACKEND_TLS_KEY")
 	if _, err := LoadConfigFromEnv(get, nil); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("missing backend key: %v", err)
 	}
-	delete(env, "SQL_ZAP_PQ_LISTEN")
+	delete(env, "ZAP_LISTEN")
 	if _, err := LoadConfigFromEnv(get, nil); err != nil {
 		t.Fatalf("HA-only needs no backend: %v", err)
 	}
-	env["SQL_ZAP_PROXY_ONLY"] = "true"
+	env["ZAP_PROXY_ONLY"] = "true"
 	if _, err := LoadConfigFromEnv(get, nil); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("standalone missing backend key: %v", err)
 	}

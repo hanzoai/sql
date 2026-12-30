@@ -16,13 +16,13 @@ self-contained `entrypoint.sh` (`SQL_*` env vars only), and `sqlha` -> `hanzo-sq
 (`cmd/sqlha/`), backed directly by `hanzoai/ha` Quasar consensus (`hanzod` Pure-PQ binary ZAP on `127.0.0.1:9182`,
 zero Patroni/Raft/gRPC/etcd).
 
-- `hanzo-sql-ha` accepts ONLY canonical `SQL_*` and `HANZO_HA_*` env vars and rejects
+- `hanzo-sql-ha` accepts ONLY canonical `SQL_*`, `QUASAR_*`, and `ZAP_*` env vars and rejects
   any `PATRONI_*` env var fail-closed.
 - Primary holds the Quasar writer lease, monotonically advances `hanzo_ha_fence`, and
   fails closed (`ALTER SYSTEM SET default_transaction_read_only = on`,
   `pg_reload_conf()`, and stale writer backend termination) on quorum or lease loss.
 - Standbys write `standby.signal` + `primary_conninfo` pointing at the Quasar lease
-  owner, monitor WAL replay LSN, and when `HANZO_HA_TAKEOVER=1` win highest-LSN
+  owner, monitor WAL replay LSN, and when `QUASAR_TAKEOVER=1` win highest-LSN
   selection + Quasar CAS BEFORE running `pg_ctl promote`. Demoted primaries run
   `pg_rewind` against the new primary before rejoining as standbys.
 - `docker-entrypoint-initdb.d/02-hanzo-ha-fence.sql` installs `hanzo_ha_fence` and

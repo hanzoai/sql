@@ -5,14 +5,14 @@
   "type": "module",
   "description": "Hanzo SQL — pg-wire endpoint over embedded Postgres (pglite), one tenant per process",
   "bin": {
-    "hanzo-sql": "./server.mjs",
-    "hanzo-sql-provision": "./provision.mjs"
+    "hanzo-sql": "./server.ts",
+    "hanzo-sql-provision": "./provision.ts"
   },
   "scripts": {
-    "start": "node server.mjs"
+    "start": "bun run server.ts"
   },
   "engines": {
-    "node": ">=24"
+    "bun": ">=1.2"
   },
   "dependencies": {
     "@electric-sql/pglite": "0.5.4",

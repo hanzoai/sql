@@ -19,18 +19,18 @@ and write fence on every member.
    `zap.tls_groups` to `MLKEM1024`. Keep `zap.allow_legacy_json` off. Strict
    workers accept binary frames only.
 3. Give the proxy its own client identity. Mount the certificate, key and
-   trust bundle read-only. Use `SQL_ZAP_BACKEND_TLS_CERT`,
-   `SQL_ZAP_BACKEND_TLS_KEY`, `SQL_ZAP_BACKEND_TLS_CA` and
-   `SQL_ZAP_BACKEND_SERVER_NAME`. The name must match the backend certificate
-   SAN even though `SQL_ZAP_BACKEND_ADDR=127.0.0.1:9652`. The canonical
-   `HANZO_PQ_TLS_DIR` layout uses `client.crt`, `client.key` and `ca.crt`
+   trust bundle read-only. Use `ZAP_BACKEND_TLS_CERT`,
+   `ZAP_BACKEND_TLS_KEY`, `ZAP_BACKEND_TLS_CA` and
+   `ZAP_BACKEND_SERVER_NAME`. The name must match the backend certificate
+   SAN even though `ZAP_BACKEND_ADDR=127.0.0.1:9652` (or `zap+pq://127.0.0.1:9652`).
+   The canonical `PQ_TLS_DIR` layout uses `client.crt`, `client.key` and `ca.crt`
    for this hop, and `tls.crt`, `tls.key` and `ca.crt` for the listener.
    Check both certificate chains and their extended key usages.
-4. Use `SQL_ZAP_PQ_LISTEN` for the front listener. Both hops require mutual
+4. Use `ZAP_LISTEN` for the front listener. Both hops require mutual
    TLS 1.3, ML-KEM-1024 and an ML-DSA-65 leaf signed by an ML-DSA-65 or
    ML-DSA-87 authority. The SQL supervisor module sets Go's `tlsauth=pq`
    and `tlskex=pq` defaults in the executable. Do not set process-wide TLS
-   overrides on other services. `SQL_ZAP_PROXY_ONLY=true` requires a separate
+   overrides on other services. `ZAP_PROXY_ONLY=true` requires a separate
    host coordinator for the database lease.
 
 ## Verify and roll out

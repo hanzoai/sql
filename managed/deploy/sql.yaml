@@ -9,7 +9,7 @@
 #
 # A tenant that needs an isolated `postgres://` = one such CR (or a
 # `ManagedDatabase` CR, the paid isolated-tenant facade). Consumer DNS =
-# `<name>.<ns>.svc.cluster.local:5432`. The DATABASE_URL is synced to the
+# `<tenant>.sql.zt:5432`. The DATABASE_URL is synced to the
 # consumer via a KMSSecret CR → k8s Secret → env `DATABASE_URL` valueFrom
 # secretKeyRef (same path docdb uses for MONGO_URI).
 apiVersion: hanzo.ai/v1
@@ -33,7 +33,7 @@ spec:
       containerPort: 5432
       protocol: TCP
   env:
-    - name: HANZO_SQL_DATA
+    - name: SQL_DATA
       value: /data/db
   # The operator creates the `data` PVC (volumeClaimTemplate) but does NOT
   # auto-mount it — the CR must mount it explicitly.
