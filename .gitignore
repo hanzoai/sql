@@ -43,3 +43,7 @@ lib*.pc
 /Release/
 /tmp_install/
 /portlock/
+
+# Editor-specific AI rule slop
+.cursorrules
+.windsurfrules
