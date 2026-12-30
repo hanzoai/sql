@@ -1,0 +1,66 @@
+# A database written on one architecture is replayed, checked and written to on
+# the other. Both directions, on real hardware of each.
+name: Portable
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  write:
+    name: write on ${{ matrix.arch }}
+    runs-on: ["linux-${{ matrix.arch }}"]
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - name: Build the server
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends build-essential bison flex perl pkg-config zlib1g-dev >/dev/null
+          ./configure -q --prefix=/tmp/sql --without-readline --without-icu
+          make -s -j"$(nproc)" install
+          for m in amcheck pageinspect pg_trgm; do make -s -j"$(nproc)" -C contrib/$m install; done
+      - name: Write
+        run: |
+          set -euo pipefail
+          scripts/portable.sh write /tmp/sql/bin /tmp/disk
+          tar -C /tmp -czf server.tgz sql
+          tar -C /tmp -czf disk.tgz disk
+      - uses: actions/upload-artifact@v3
+        with:
+          name: portable-${{ matrix.arch }}
+          path: |
+            server.tgz
+            disk.tgz
+          retention-days: 1
+
+  check:
+    name: ${{ matrix.from }} disk on ${{ matrix.arch }}
+    needs: write
+    runs-on: ["linux-${{ matrix.arch }}"]
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, from: arm64 }
+          - { arch: arm64, from: amd64 }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - uses: actions/download-artifact@v3
+        with: { name: "portable-${{ matrix.arch }}", path: here }
+      - uses: actions/download-artifact@v3
+        with: { name: "portable-${{ matrix.from }}", path: there }
+      - name: Replay, check, take over
+        run: |
+          set -euo pipefail
+          tar -C /tmp -xzf here/server.tgz
+          tar -C /tmp -xzf there/disk.tgz
+          scripts/portable.sh check /tmp/sql/bin /tmp/disk

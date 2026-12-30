@@ -2200,6 +2200,10 @@ common_functional_flags = [
   # Disable optimizations that assume no overflow; needed for gcc 4.3+
   '-fwrapv',
   '-fexcess-precision=standard',
+  # One result on every architecture: aarch64 fuses a*b+c by default, x86-64 does
+  # not, and its char is unsigned.  Both reach disk through indexes.
+  '-ffp-contract=off',
+  '-fsigned-char',
   # Without -fpch-deps gcc emits dependencies that are insufficient for ccache
   # to trigger a rebuild when the precompiled header changes. We could make
   # this depend on using gcc and precompiled headers being enabled, but that's

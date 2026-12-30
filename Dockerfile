@@ -149,6 +149,8 @@ RUN cd /tmp \
         --with-pgconfig="${SQL_PREFIX}/bin/sql-config" \
         --without-raster \
         --without-address-standardizer \
+        CFLAGS="-g -O2 -ffp-contract=off -fsigned-char" \
+        CXXFLAGS="-g -O2 -ffp-contract=off -fsigned-char" \
     && make -j"$(nproc)" \
     && make install \
     && cd / && rm -rf /tmp/postgis-*

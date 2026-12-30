@@ -598,6 +598,12 @@ if test "$GCC" = yes -a "$ICC" = no; then
   # Disable FP optimizations that cause various errors on gcc 4.5+ or maybe 4.6+
   PGAC_PROG_CC_CFLAGS_OPT([-fexcess-precision=standard])
   PGAC_PROG_CXX_CFLAGS_OPT([-fexcess-precision=standard])
+  # One result on every architecture: aarch64 fuses a*b+c by default, x86-64 does
+  # not, and its char is unsigned.  Both reach disk through indexes.
+  PGAC_PROG_CC_CFLAGS_OPT([-ffp-contract=off])
+  PGAC_PROG_CXX_CFLAGS_OPT([-ffp-contract=off])
+  PGAC_PROG_CC_CFLAGS_OPT([-fsigned-char])
+  PGAC_PROG_CXX_CFLAGS_OPT([-fsigned-char])
   # Optimization flags for specific files that benefit from loop unrolling
   PGAC_PROG_CC_VAR_OPT(CFLAGS_UNROLL_LOOPS, [-funroll-loops])
   # Optimization flags for specific files that benefit from vectorization

@@ -95,6 +95,28 @@ Tests: `python3 bin/test_reconcile.py` starts a leader and a standby under Patro
 is run by hand, against the image's PostgreSQL major (18): CI has no server and the
 image has no raft extra. Last run on PostgreSQL 16.15 and 18.6.
 
+## One disk format on every architecture
+
+A data directory, a base backup and WAL written on amd64 work on arm64 and the
+reverse, so a cluster may mix them. The page layout is already the same on both.
+What could differ is what the server computes and then stores in an index, so:
+
+- `configure.ac`, `configure` and `meson.build` add `-ffp-contract=off` (aarch64
+  fuses `a*b+c` by default, x86-64 does not) and `-fsigned-char`. `pg_config`
+  hands both flags to every PGXS extension. PostGIS
+  builds its core outside PGXS, so the Dockerfile passes them to it.
+- `entrypoint.sh` creates clusters with the builtin `C.UTF-8` locale. Sort order
+  is then compiled into the server and does not move with the C library. A
+  database made with a libc locale such as `en_US.utf8` is only safe between
+  hosts whose C library is the same version: dump and load it to move it over.
+- `.hanzo/workflows/portable.yml` runs `scripts/portable.sh` on real hardware of
+  each architecture. One writes a cluster, the other replays its WAL, compares
+  every row, checks every index against its table, rebuilds the indexes and
+  compares them byte for byte, then takes over as the writer.
+
+`sin`, `exp` and the like come from the C library. Do not index their results
+unless every host has the same C library.
+
 ## contrib/hanzo_iam
 
 OAuth validator for hanzo-sql (`oauth_validator_libraries = 'hanzo_iam'`), built with PGXS

@@ -95,6 +95,11 @@ if [ ! -s "$SQL_DATA/PG_VERSION" ]; then
     -D "$SQL_DATA"
     --username="$SQL_USER"
     --encoding=UTF8
+    # Sort order comes from the server itself, so an index built on one host's
+    # architecture and C library stays valid on every other.
+    --locale-provider=builtin
+    --builtin-locale=C.UTF-8
+    --locale=C.UTF-8
     --data-checksums
     --auth-local=trust
     --auth-host="$auth_method"
