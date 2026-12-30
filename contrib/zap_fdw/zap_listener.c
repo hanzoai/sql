@@ -5,8 +5,11 @@
  * configurable port (default 9651, or SQL_ZAP_LISTEN):
  *   - Native Binary SQL ZAP opcodes (0x10..0x15 -> 0x1F): zero HTTP, zero JSON
  *     (parameterized SQL query/exec, search_path binding, transactions, ping).
- *   - Legacy ZAP-HTTP compatibility frames require explicit opt-in and
- *     are always disabled in strict PQ mode and for a restricted worker.
+ *   - Pure Native Binary ZAP v2 operation frames (MsgTypeOpRequest 0x82 ->
+ *     MsgTypeOpResponse 0x83, compact binary KV headers): require explicit
+ *     opt-in (zap.allow_legacy_json=on) and are always disabled in strict PQ
+ *     mode and for a restricted worker. Legacy zap-proto/http (0x01/0x02)
+ *     frames are rejected fail-closed.
  *
  * Transport security:
  *   - Enforces OpenSSL 3.5+ Pure-PQ mTLS 1.3 (TLS 1.3 only, FIPS 203 MLKEM1024,
@@ -685,36 +688,68 @@ write_all(ZapConn *c, const uint8_t *buf, uint32_t n)
 
 /* ---- Frame builders ---- */
 
-/* Build legacy [BE length][ZAP_FRAME_RESPONSE] for status + JSON body. palloc'd. */
+/* Compact binary KV header list: Content-Type: application/json (34 bytes). */
+static const uint8_t zap_json_headers[] = {
+	0x01, 0x00,					/* count = 1 */
+	0x0c, 0x00,					/* klen = 12 */
+	'C', 'o', 'n', 't', 'e', 'n', 't', '-', 'T', 'y', 'p', 'e',
+	0x10, 0x00,					/* vlen = 16 */
+	'a', 'p', 'p', 'l', 'i', 'c', 'a', 't', 'i', 'o', 'n', '/', 'j', 's', 'o', 'n'
+};
+
+/* Build [BE length][OpResponse 0x83 frame] for status + JSON payload. palloc'd. */
 static uint8_t *
 build_response(uint32_t status, const char *body, uint32_t body_len, uint32_t *outlen)
 {
-    uint32_t frame_len = ZAP_HEADER_SIZE + ZAP_RESP_SLOTSIZE + body_len;
-    uint32_t total = 4 + frame_len;
-    uint8_t *out = palloc0(total);
-    uint8_t *f = out + 4;
-    uint32_t root = ZAP_ROOT_OFFSET;
+	const uint32_t hdr_len = (uint32_t) sizeof(zap_json_headers);
+	const uint32_t fixed_len = ZAP_HEADER_SIZE + ZAP_OP_RESP_SLOTSIZE + hdr_len;
+	uint32_t	frame_len,
+				total,
+				root,
+				hslot,
+				pslot,
+				data_pos;
+	uint8_t    *out,
+			   *f;
 
-    zap_wr_u32be(out, frame_len);
+	if (body_len > ZAP_MAX_FRAME - fixed_len)
+		return NULL;
 
-    memcpy(f, ZAP_MAGIC, 4);
-    zap_wr_u16(f + 4, 1);                                    /* version */
-    zap_wr_u16(f + 6, (uint16_t) (ZAP_FRAME_RESPONSE << 8)); /* flags: type<<8 */
-    zap_wr_u32(f + 8, ZAP_ROOT_OFFSET);                      /* rootOffset */
-    zap_wr_u32(f + 12, frame_len);                           /* size */
+	frame_len = fixed_len + body_len;
+	total = 4u + frame_len;
+	out = palloc0(total);
+	f = out + 4;
+	root = ZAP_ROOT_OFFSET;
 
-    zap_wr_u16(f + root + ZAP_RESP_STATUS, (uint16_t) status);
-    if (body_len > 0)
-    {
-        uint32_t slot = root + ZAP_RESP_BODY;
-        uint32_t data_start = root + ZAP_RESP_SLOTSIZE;
-        zap_wr_u32(f + slot, data_start - slot);
-        zap_wr_u32(f + slot + 4, body_len);
-        memcpy(f + data_start, body, body_len);
-    }
+	zap_wr_u32be(out, frame_len);
 
-    *outlen = total;
-    return out;
+	memcpy(f, ZAP_MAGIC, 4);
+	zap_wr_u16(f + 4, ZAP_VERSION_2);
+	zap_wr_u16(f + 6, (uint16_t) (ZAP_MSG_OP_RESPONSE << 8));
+	zap_wr_u32(f + 8, ZAP_ROOT_OFFSET);
+	zap_wr_u32(f + 12, frame_len);
+
+	zap_wr_u32(f + root + ZAP_OP_RESP_STATUS, status);
+	zap_wr_u32(f + root + ZAP_OP_RESP_EDGE_FLAGS, 0u);
+
+	data_pos = root + ZAP_OP_RESP_SLOTSIZE;
+
+	hslot = root + ZAP_OP_RESP_HEADERS;
+	zap_wr_u32(f + hslot, data_pos - hslot);
+	zap_wr_u32(f + hslot + 4, hdr_len);
+	memcpy(f + data_pos, zap_json_headers, hdr_len);
+	data_pos += hdr_len;
+
+	if (body_len > 0 && body != NULL)
+	{
+		pslot = root + ZAP_OP_RESP_PAYLOAD;
+		zap_wr_u32(f + pslot, data_pos - pslot);
+		zap_wr_u32(f + pslot + 4, body_len);
+		memcpy(f + data_pos, body, body_len);
+	}
+
+	*outlen = total;
+	return out;
 }
 
 /*
@@ -779,15 +814,20 @@ build_bin_response(uint32_t status, uint32_t ncols, uint64_t rows,
 static int
 reply(ZapConn *c, MemoryContext ctx, uint32_t status, const char *body)
 {
-    MemoryContext old = MemoryContextSwitchTo(ctx);
-    uint32_t len;
-    uint8_t *resp = build_response(status, body, (uint32_t) strlen(body), &len);
-    int rc;
+	MemoryContext old = MemoryContextSwitchTo(ctx);
+	size_t		blen = body ? strlen(body) : 0;
+	uint32_t	len = 0;
+	uint8_t    *resp = NULL;
+	int			rc;
 
-    MemoryContextSwitchTo(old);
-    rc = write_all(c, resp, len);
-    pfree(resp);
-    return rc;
+	if (blen <= ZAP_MAX_FRAME)
+		resp = build_response(status, body, (uint32_t) blen, &len);
+	MemoryContextSwitchTo(old);
+	if (!resp)
+		return -1;
+	rc = write_all(c, resp, len);
+	pfree(resp);
+	return rc;
 }
 
 static int
@@ -1425,57 +1465,73 @@ handle_frame(ZapConn *c, MemoryContext ctx, const uint8_t *frame, uint32_t flen,
         return FRAME_CLOSE;
     }
 
-    /* Legacy ZAP-HTTP binary frame (type=1) for hanzoai/orm & hanzoai/iam compatibility */
-    if (ftype != ZAP_FRAME_REQUEST)
-        return FRAME_CLOSE;
+	/* Legacy zap-proto/http frames (0x01) are rejected fail-closed. */
+	if (ftype == 1u)
+	{
+		rc = reply_bin_err(c, ctx, 400, "0A000",
+						   "legacy zap-proto/http frames (0x01/0x02) are rejected; use native binary SQL ZAP opcodes (0x10..0x15) or ZAP v2 OpRequest (0x82)");
+		return rc < 0 ? FRAME_CLOSE : FRAME_DONE;
+	}
 
-    if (!zap_legacy_json_allowed())
-    {
-        rc = reply_bin_err(c, ctx, 400, "0A000", "legacy JSON-in-ZAP frames disabled; use native binary SQL ZAP opcodes (0x10..0x15)");
-        return rc < 0 ? FRAME_CLOSE : FRAME_DONE;
-    }
+	/* Pure Native Binary ZAP v2 OpRequest (0x82 -> OpResponse 0x83) */
+	if (ftype != ZAP_MSG_OP_REQUEST)
+		return FRAME_CLOSE;
 
-    {
-        uint32_t path_len, body_len;
-        const uint8_t *path_b = zap_read_var(frame, size, root, ZAP_REQ_TARGET, &path_len);
-        const uint8_t *body_b = zap_read_var(frame, size, root, ZAP_REQ_BODY, &body_len);
-        char path[128];
+	if (!zap_legacy_json_allowed())
+	{
+		rc = reply_bin_err(c, ctx, 400, "0A000",
+						   "JSON-in-ZAP OpRequest (0x82) frames disabled; use native binary SQL ZAP opcodes (0x10..0x15)");
+		return rc < 0 ? FRAME_CLOSE : FRAME_DONE;
+	}
 
-        if (path_b)
-        {
-            uint32_t n = path_len < sizeof(path) - 1 ? path_len : sizeof(path) - 1;
-            memcpy(path, path_b, n);
-            path[n] = '\0';
-        }
-        else
-            path[0] = '\0';
+	{
+		uint32_t	op_id_len,
+					hdrs_len,
+					body_len;
+		const uint8_t *op_id_b,
+				   *hdrs_b,
+				   *body_b;
+		char		path[128];
 
-        if (strcmp(path, "/begin") == 0)
-        {
-            *level = parse_isolation(body_b, body_len);
-            if (*level < 0)
-                rc = reply(c, ctx, 400, "{\"error\":\"isolation is read committed, repeatable read or serializable\"}");
-            else if (!tx_worker)
-            {
-                *is_binary_handoff = false;
-                return FRAME_HANDOFF;
-            }
-            else
-                rc = begin_tx(c, ctx, *level, false);
-        }
-        else if (strcmp(path, "/commit") == 0)
-            rc = commit_tx(c, ctx, false);
-        else if (strcmp(path, "/rollback") == 0)
-        {
-            abort_tx(c);
-            rc = reply(c, ctx, 200, "{\"ok\":true}");
-        }
-        else if (c->in_tx || c->failed)
-            rc = tx_request(c, ctx, path, body_b, body_len);
-        else
-            rc = single_request(c, ctx, path, body_b, body_len);
-        return rc < 0 ? FRAME_CLOSE : FRAME_DONE;
-    }
+		if (size - root < ZAP_OP_REQ_SLOTSIZE)
+			return reply(c, ctx, 400, "{\"error\":\"bad frame\"}") < 0 ? FRAME_CLOSE : FRAME_DONE;
+
+		hdrs_b = zap_read_var(frame, size, root, ZAP_OP_REQ_HEADERS, &hdrs_len);
+		if (hdrs_b && zap_validate_headers(hdrs_b, hdrs_len) < 0)
+			return reply(c, ctx, 400, "{\"error\":\"bad headers\"}") < 0 ? FRAME_CLOSE : FRAME_DONE;
+
+		op_id_b = zap_read_var(frame, size, root, ZAP_OP_REQ_OP_ID, &op_id_len);
+		if (zap_extract_op_path(op_id_b, op_id_len, path, sizeof(path)) < 0)
+			return reply(c, ctx, 400, "{\"error\":\"bad op_id\"}") < 0 ? FRAME_CLOSE : FRAME_DONE;
+
+		body_b = zap_read_var(frame, size, root, ZAP_OP_REQ_PAYLOAD, &body_len);
+
+		if (strcmp(path, "/begin") == 0 || strcmp(path, "/tx/begin") == 0)
+		{
+			*level = parse_isolation(body_b, body_len);
+			if (*level < 0)
+				rc = reply(c, ctx, 400, "{\"error\":\"isolation is read committed, repeatable read or serializable\"}");
+			else if (!tx_worker)
+			{
+				*is_binary_handoff = false;
+				return FRAME_HANDOFF;
+			}
+			else
+				rc = begin_tx(c, ctx, *level, false);
+		}
+		else if (strcmp(path, "/commit") == 0 || strcmp(path, "/tx/commit") == 0)
+			rc = commit_tx(c, ctx, false);
+		else if (strcmp(path, "/rollback") == 0 || strcmp(path, "/tx/rollback") == 0)
+		{
+			abort_tx(c);
+			rc = reply(c, ctx, 200, "{\"ok\":true}");
+		}
+		else if (c->in_tx || c->failed)
+			rc = tx_request(c, ctx, path, body_b, body_len);
+		else
+			rc = single_request(c, ctx, path, body_b, body_len);
+		return rc < 0 ? FRAME_CLOSE : FRAME_DONE;
+	}
 }
 
 static FrameOutcome
@@ -2193,10 +2249,10 @@ _PG_init(void)
                                "Colon-separated pure FIPS 203 ML-KEM TLS 1.3 groups (default \"MLKEM1024\").",
                                NULL, &zap_tls_groups, "MLKEM1024",
                                PGC_POSTMASTER, 0, NULL, NULL, NULL);
-    DefineCustomBoolVariable("zap.allow_legacy_json",
-                             "Allow legacy ZAP-HTTP compatibility frames (type=1) alongside native binary SQL opcodes (0x10..0x15).",
+	DefineCustomBoolVariable("zap.allow_legacy_json",
+							 "Allow JSON-payload ZAP v2 OpRequest (0x82/0x83) frames alongside native binary SQL opcodes (0x10..0x15) when not in strict PQ mode.",
 							 NULL, &zap_allow_legacy_json, false,
-                             PGC_POSTMASTER, 0, NULL, NULL, NULL);
+							 PGC_POSTMASTER, 0, NULL, NULL, NULL);
 
 	if (!process_shared_preload_libraries_in_progress || !zap_enabled)
 	{

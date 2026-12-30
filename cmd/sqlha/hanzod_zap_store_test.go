@@ -168,18 +168,40 @@ func startFakePurePQZAPLeaseServer(t *testing.T, srvTLS *tls.Config) (string, *a
 }
 
 func TestNormalizeZAPEndpoint(t *testing.T) {
-	cases := map[string]string{
-		"127.0.0.1:9182":               "127.0.0.1:9182",
-		"127.0.0.1:2379":               "127.0.0.1:9182",
-		"10.0.0.19:9183":               "10.0.0.19:9182",
-		"zap+pq://10.0.0.19:9182":      "10.0.0.19:9182",
-		"zap+purepq://10.0.0.19:9182":  "10.0.0.19:9182",
-		"https://10.0.0.19:2379/v1/ha": "10.0.0.19:9182",
-		"10.0.0.19":                    "10.0.0.19:9182",
+	valid := map[string]string{
+		"127.0.0.1:9182":              "127.0.0.1:9182",
+		"zap+pq://10.0.0.19:9182":     "10.0.0.19:9182",
+		"zap+purepq://10.0.0.19:9182": "10.0.0.19:9182",
+		"10.0.0.19":                   "10.0.0.19:9182",
+		"[::1]:9182":                  "[::1]:9182",
+		"zap+pq://[::1]:9182":         "[::1]:9182",
+		"zap+pq://127.0.0.1:9182/":    "127.0.0.1:9182",
 	}
-	for in, want := range cases {
-		if got := normalizeZAPEndpoint(in); got != want {
-			t.Errorf("normalizeZAPEndpoint(%q) = %q, want %q", in, got, want)
+	for in, want := range valid {
+		got, err := normalizeZAPEndpoint(in)
+		if err != nil || got != want {
+			t.Errorf("normalizeZAPEndpoint(%q) = (%q, %v), want (%q, nil)", in, got, err, want)
+		}
+	}
+
+	rejected := []struct {
+		in   string
+		want error
+	}{
+		{"http://127.0.0.1:9182", ErrHAHTTPForbidden},
+		{"https://10.0.0.19:9182", ErrHAHTTPForbidden},
+		{"https://10.0.0.19:2379/v1/ha", ErrHAHTTPForbidden},
+		{"zap://127.0.0.1:9182", ErrHAPlainZAPForbidden},
+		{"127.0.0.1:2379", ErrHALegacyPortForbidden},
+		{"zap+pq://127.0.0.1:2379", ErrHALegacyPortForbidden},
+		{"10.0.0.19:9183", ErrHALegacyPortForbidden},
+		{"zap+pq://10.0.0.19:9183", ErrHALegacyPortForbidden},
+		{"grpc://127.0.0.1:9182", ErrInvalidConfig},
+	}
+	for _, tc := range rejected {
+		got, err := normalizeZAPEndpoint(tc.in)
+		if !errors.Is(err, tc.want) {
+			t.Errorf("normalizeZAPEndpoint(%q) = (%q, %v), want error %v", tc.in, got, err, tc.want)
 		}
 	}
 }
@@ -273,10 +295,31 @@ func TestHanzodZAPStorePersistentPoolReconnectAndSupervisor(t *testing.T) {
 
 	// Verify fail-closed rejection when TLSConfig is nil.
 	if _, err := NewHanzodZAPStore(HanzodZAPStoreConfig{
-		Endpoints: []string{addr},
+		Endpoints: []string{"zap+pq://" + addr},
 		RequirePQ: true,
 		PurePQ:    true,
 	}); !errors.Is(err, ErrPQConfigRequired) {
 		t.Fatalf("expected ErrPQConfigRequired without TLSConfig, got %v", err)
+	}
+
+	// Verify fail-closed rejection on http(s)://, plaintext zap://, and legacy :2379/:9183.
+	for _, tc := range []struct {
+		ep   string
+		want error
+	}{
+		{"http://" + addr, ErrHAHTTPForbidden},
+		{"https://" + addr, ErrHAHTTPForbidden},
+		{"zap://" + addr, ErrHAPlainZAPForbidden},
+		{"127.0.0.1:2379", ErrHALegacyPortForbidden},
+		{"127.0.0.1:9183", ErrHALegacyPortForbidden},
+	} {
+		if _, err := NewHanzodZAPStore(HanzodZAPStoreConfig{
+			Endpoints: []string{tc.ep},
+			TLSConfig: cliTLS,
+			RequirePQ: true,
+			PurePQ:    true,
+		}); !errors.Is(err, tc.want) {
+			t.Fatalf("NewHanzodZAPStore(%q) = %v, want %v", tc.ep, err, tc.want)
+		}
 	}
 }

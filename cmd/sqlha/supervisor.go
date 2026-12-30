@@ -35,7 +35,7 @@ const (
 	defaultSQLSocketDir   = "/run/hanzo-sql"
 	defaultSQLPort        = 5432
 	defaultSQLDB          = "postgres"
-	defaultHAEndpoints    = "127.0.0.1:9182"
+	defaultHAEndpoints    = "zap+pq://127.0.0.1:9182"
 	defaultHALeaseKey     = "/hanzo/ha/sql/writer"
 	defaultHAService      = "sql"
 	defaultHALeaseTTL     = 30 * time.Second
@@ -325,6 +325,15 @@ func (c Config) Validate() error {
 	}
 	if len(c.HAEndpoints) == 0 {
 		return fmt.Errorf("%w: QUASAR_ENDPOINTS must not be empty", ErrInvalidConfig)
+	}
+	for _, ep := range c.HAEndpoints {
+		norm, err := normalizeZAPEndpoint(ep)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+		}
+		if norm == "" {
+			return fmt.Errorf("%w: QUASAR_ENDPOINTS contains empty endpoint", ErrInvalidConfig)
+		}
 	}
 	if strings.TrimSpace(c.LeaseKey) == "" {
 		return fmt.Errorf("%w: QUASAR_LEASE_KEY must not be empty", ErrInvalidConfig)

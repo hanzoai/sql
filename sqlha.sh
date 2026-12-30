@@ -2,7 +2,7 @@
 # sqlha — Hanzo SQL native Quasar HA supervisor entrypoint.
 #
 # Runs local sqld under hanzo-sql-ha, backed directly by hanzoai/ha Quasar
-# consensus (hanzod Pure-PQ binary ZAP on 127.0.0.1:9182 by default):
+# consensus (hanzod Pure-PQ binary ZAP on zap+pq://127.0.0.1:9182 by default):
 #   - Monotonic writer lease + hanzo_ha_fence epoch fencing
 #   - Fail-closed demotion (default_transaction_read_only = on + stale writer termination)
 #   - Highest-LSN deterministic standby promotion ONLY after Quasar CAS lease win
@@ -35,7 +35,7 @@ if [ -z "${SQL_DATA:-}" ]; then
   fi
 fi
 export SQL_DATA
-export QUASAR_ENDPOINTS="${QUASAR_ENDPOINTS:-127.0.0.1:9182}"
+export QUASAR_ENDPOINTS="${QUASAR_ENDPOINTS:-zap+pq://127.0.0.1:9182}"
 export QUASAR_LEASE_KEY="${QUASAR_LEASE_KEY:-${HANZO_HA_LEASE_KEY:-/hanzo/ha/sql/writer}}"
 export QUASAR_LEASE_TTL="${QUASAR_LEASE_TTL:-30s}"
 export QUASAR_RENEW_INTERVAL="${QUASAR_RENEW_INTERVAL:-5s}"

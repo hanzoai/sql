@@ -80,23 +80,27 @@ zap() {
     for (@ARGV) {
       if (/^!(.*)/) { system("sh", $1) == 0 or die "step $1"; next }
       my ($path, $sql) = split / /, $_, 2;
+      my $op_id = "POST $path";
       my $body = defined $sql ? qq({"sql":"$sql"}) : "{}";
-      my ($head, $tail) = ("\0" x 48, "");
-      for ([1, $path], [4, $body]) {
-        my ($slot, $v) = @$_;
-        substr($head, 8 * $slot, 8) = pack("VV", 48 + length($tail) - 8 * $slot, length $v);
+      my ($head, $tail) = ("\0" x 64, "");
+      for ([16, $op_id], [56, $body]) {
+        my ($off, $v) = @$_;
+        substr($head, $off, 8) = pack("VV", 64 + length($tail) - $off, length $v);
         $tail .= $v;
       }
-      my $size = 64 + length $tail;
-      print $s pack("N", $size), "ZAP\0", pack("vvVV", 1, 1 << 8, 16, $size), $head, $tail;
+      my $size = 80 + length $tail;
+      print $s pack("N", $size), "ZAP\0", pack("vvVV", 2, 0x82 << 8, 16, $size), $head, $tail;
       $s->flush;
       local $SIG{ALRM} = sub { print "000 no reply\n"; exit };
       alarm 30;
       read($s, my $len, 4) == 4 or do { print "000 closed\n"; exit };
       read($s, my $f, unpack("N", $len));
       alarm 0;
-      my ($rel, $n) = unpack("VV", substr($f, 48, 8));
-      print unpack("v", substr($f, 16, 2)), " ", substr($f, 48 + $rel, $n), "\n";
+      substr($f, 0, 4) eq "ZAP\0" && (unpack("v", substr($f, 6, 2)) >> 8) == 0x83
+        or die "bad native ZAP OpResponse frame";
+      my ($rel, $n) = unpack("VV", substr($f, 32, 8));
+      my $out = $n ? substr($f, 32 + $rel, $n) : "";
+      print unpack("V", substr($f, 16, 4)), " ", $out, "\n";
     }
   ' $Z "$@"
 }

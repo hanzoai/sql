@@ -17,7 +17,10 @@ image and zero database apt packages), with source-built PostGIS, pgvector,
 pg_cron, `contrib/zap_fdw`, and `contrib/hanzo_iam`, a self-contained
 `entrypoint.sh` (`SQL_*` env vars only), and `sqlha` -> `hanzo-sql-ha`
 (`cmd/sqlha/`), backed directly by `hanzoai/ha` Quasar consensus (`hanzod`
-Pure-PQ binary ZAP on `127.0.0.1:9182`, zero Patroni/Raft/gRPC/etcd).
+Pure-PQ binary ZAP on `zap+pq://127.0.0.1:9182`, zero Patroni/Raft/gRPC/etcd).
+`contrib/zap_fdw` speaks native binary SQL ZAP (`0x10..0x1F`) and Pure Native
+Binary ZAP v2 (`0x82` `OpRequest` -> `0x83` `OpResponse`, zero legacy
+`zap-proto/http` `0x01/0x02`).
 
 - `AC_INIT([Hanzo SQL], [19.0], [security@hanzo.ai], [hanzo-sql], [https://hanzo.ai/sql])`:
   `SELECT version();` reports `Hanzo SQL 19.0 ...`, `sqld --version` reports

@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,10 +50,10 @@ const (
 	zapReqFlagResp       uint32 = 2
 	zapMaxFrameSize             = 4 * 1024 * 1024
 
-	defaultZAPService       = "sql"
-	defaultZAPRPCTimeout    = 3 * time.Second
-	defaultZAPPort          = "9182"
-	defaultPQTLSServerName  = "hanzo-pq-zap.internal"
+	defaultZAPService      = "sql"
+	defaultZAPRPCTimeout   = 3 * time.Second
+	defaultZAPPort         = "9182"
+	defaultPQTLSServerName = "hanzo-pq-zap.internal"
 )
 
 var (
@@ -63,6 +64,18 @@ var (
 	// ErrNonPQCertificate is returned fail-closed when a certificate or CA is
 	// not FIPS 204 ML-DSA-65 (or ML-DSA-65/87 CA).
 	ErrNonPQCertificate = errors.New("sqlha/zap: peer TLS certificate is not FIPS 204 ML-DSA")
+
+	// ErrHAHTTPForbidden is returned fail-closed when an http:// or https://
+	// HA endpoint is configured instead of native Pure-PQ ZAP (:9182).
+	ErrHAHTTPForbidden = errors.New("sqlha/zap: http(s):// HA lease transport is forbidden; use native Pure-PQ ZAP (zap+pq://host:9182)")
+
+	// ErrHAPlainZAPForbidden is returned fail-closed when a plaintext zap://
+	// HA endpoint is configured instead of zap+pq://.
+	ErrHAPlainZAPForbidden = errors.New("sqlha/zap: plaintext zap:// HA endpoint is forbidden; use zap+pq://host:9182")
+
+	// ErrHALegacyPortForbidden is returned fail-closed when a legacy etcd/kine
+	// (:2379) or HTTP HA (:9183) port is configured instead of native ZAP (:9182).
+	ErrHALegacyPortForbidden = errors.New("sqlha/zap: legacy :2379/:9183 HA port is forbidden; use native Pure-PQ ZAP (:9182)")
 )
 
 // HanzodZAPStoreConfig configures a native Pure-PQ binary ZAP (:9182) lease
@@ -99,35 +112,60 @@ type HanzodZAPStore struct {
 
 var _ lease.Store = (*HanzodZAPStore)(nil)
 
-// normalizeZAPEndpoint converts zap://, zap+pq://, zap+purepq://, or bare
-// host:port endpoints into host:port for native Pure-PQ ZAP (:9182). Legacy
-// :2379 and :9183 ports are transparently mapped to :9182.
-func normalizeZAPEndpoint(raw string) string {
+// normalizeZAPEndpoint validates and normalizes a native Pure-PQ ZAP (:9182)
+// HA endpoint (zap+pq://host:port, zap+purepq://host:port, or bare host[:port]).
+// Fails closed on http(s)://, plaintext zap://, legacy :2379/:9183 ports, and
+// unknown schemes.
+func normalizeZAPEndpoint(raw string) (string, error) {
 	ep := strings.TrimSpace(raw)
 	if ep == "" {
-		return ""
+		return "", nil
 	}
-	for _, pfx := range []string{"zap+purepq://", "zap+pq://", "zap://", "https://", "http://"} {
-		if strings.HasPrefix(strings.ToLower(ep), pfx) {
-			ep = ep[len(pfx):]
-			break
-		}
+	low := strings.ToLower(ep)
+	switch {
+	case strings.HasPrefix(low, "http://"), strings.HasPrefix(low, "https://"):
+		return "", fmt.Errorf("%w: %q", ErrHAHTTPForbidden, raw)
+	case strings.HasPrefix(low, "zap://"):
+		return "", fmt.Errorf("%w: %q", ErrHAPlainZAPForbidden, raw)
+	case strings.HasPrefix(low, "zap+purepq://"):
+		ep = ep[len("zap+purepq://"):]
+	case strings.HasPrefix(low, "zap+pq://"):
+		ep = ep[len("zap+pq://"):]
+	case strings.Contains(ep, "://"):
+		return "", fmt.Errorf("%w: unsupported HA endpoint scheme %q (want zap+pq://host:9182)", ErrInvalidConfig, raw)
 	}
-	if i := strings.IndexByte(ep, '/'); i >= 0 {
-		ep = ep[:i]
-	}
-	ep = strings.TrimSpace(ep)
-	if ep == "" {
-		return ""
+	ep = strings.TrimRight(strings.TrimSpace(ep), "/")
+	if ep == "" || strings.ContainsAny(ep, "/?#@") {
+		return "", fmt.Errorf("%w: invalid HA ZAP endpoint %q", ErrInvalidConfig, raw)
 	}
 	host, port, err := net.SplitHostPort(ep)
 	if err != nil {
-		return net.JoinHostPort(ep, defaultZAPPort)
+		if strings.HasPrefix(ep, "[") && strings.HasSuffix(ep, "]") {
+			host = ep[1 : len(ep)-1]
+			port = defaultZAPPort
+		} else if !strings.Contains(ep, ":") {
+			host = ep
+			port = defaultZAPPort
+		} else {
+			return "", fmt.Errorf("%w: invalid HA ZAP endpoint %q: %v", ErrInvalidConfig, raw, err)
+		}
 	}
-	if port == "" || port == "9183" || port == "2379" {
+	host = strings.TrimSpace(host)
+	port = strings.TrimSpace(port)
+	if host == "" {
+		return "", fmt.Errorf("%w: empty host in HA ZAP endpoint %q", ErrInvalidConfig, raw)
+	}
+	if port == "" {
 		port = defaultZAPPort
 	}
-	return net.JoinHostPort(host, port)
+	if port == "2379" || port == "9183" {
+		return "", fmt.Errorf("%w: %q", ErrHALegacyPortForbidden, raw)
+	}
+	pnum, err := strconv.Atoi(port)
+	if err != nil || pnum <= 0 || pnum > 65535 {
+		return "", fmt.Errorf("%w: invalid port in HA ZAP endpoint %q", ErrInvalidConfig, raw)
+	}
+	return net.JoinHostPort(host, port), nil
 }
 
 func defaultSQLZAPNodeID() string {
@@ -142,7 +180,11 @@ func defaultSQLZAPNodeID() string {
 func NewHanzodZAPStore(cfg HanzodZAPStoreConfig) (*HanzodZAPStore, error) {
 	var eps []string
 	for _, raw := range cfg.Endpoints {
-		if norm := normalizeZAPEndpoint(raw); norm != "" {
+		norm, err := normalizeZAPEndpoint(raw)
+		if err != nil {
+			return nil, err
+		}
+		if norm != "" {
 			eps = append(eps, norm)
 		}
 	}

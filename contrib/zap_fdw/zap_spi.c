@@ -1,5 +1,5 @@
 /*
- * zap_spi.c — execute ZAP-HTTP /query and /exec requests via SPI.
+ * zap_spi.c — execute native binary ZAP (0x10..0x1F / 0x82..0x83) SQL requests via SPI.
  *
  * A request body is JSON {"sql": "... $1 $2 ...", "args": ["a", "b"]}. Args are
  * bound as parameters of unknown type, so Postgres coerces each like a string

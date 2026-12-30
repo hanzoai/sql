@@ -13,41 +13,69 @@
  *      ZAP_OP_SQL_PING     (0x15): binary liveness/recovery probe
  *      ZAP_OP_SQL_RESP     (0x1F): binary SQL response frame
  *
- *   2. Legacy ZAP-HTTP compatibility frames (type 1=request, 2=response) for
- *      existing hanzoai/orm & hanzoai/iam clients during zero-downtime rollout
- *      (disableable via zap.allow_legacy_json=off / SQL_ZAP_DISABLE_JSON=true).
+ *   2. Pure Native Binary ZAP v2 operation frames (MsgTypeOpRequest 0x82 ->
+ *      MsgTypeOpResponse 0x83, matching lux.network/zap + hanzoai/gateway/v2/edge)
+ *      with compact binary KV headers (opt-in via zap.allow_legacy_json=on when
+ *      not in strict PQ / restricted-worker mode). Legacy zap-proto/http frames
+ *      (0x01/0x02) are rejected fail-closed.
  *
  * Transport: each message is one length-prefixed frame — a 4-byte BIG-ENDIAN
  * length N followed by N frame bytes (never HTTP/1.x plaintext).
  *
- * Frame header (16 bytes):
- *   [0:4] "ZAP\0"  [4:6] version u16 LE  [6:8] flags u16 LE
- *   [8:12] rootOffset u32 LE (=16)  [12:16] size u32 LE (= frame length)
- *   type = flags >> 8.
+ * Frame header (16 bytes, little-endian):
+ *   [0:4]   "ZAP\0"
+ *   [4:6]   version    u16 LE (1 or 2)
+ *   [6:8]   flags      u16 LE (msgType << 8)
+ *   [8:12]  rootOffset u32 LE (= 16)
+ *   [12:16] size       u32 LE (= frame length N)
+ *
+ * OpRequest (0x82) root object (64-byte fixed section):
+ *   [0:1]   isAdmin     bool
+ *   [4:8]   edgeFlags   u32 LE
+ *   [8:16]  permissions i64 LE
+ *   [16:24] opId        text  {relOffset u32 LE, len u32 LE} ("METHOD /path" or "/path")
+ *   [24:32] tenantId    text  {relOffset u32 LE, len u32 LE}
+ *   [32:40] userId      text  {relOffset u32 LE, len u32 LE}
+ *   [40:48] streamId    text  {relOffset u32 LE, len u32 LE}
+ *   [48:56] headers     bytes {relOffset u32 LE, len u32 LE} (compact binary KV list)
+ *   [56:64] payload     bytes {relOffset u32 LE, len u32 LE} (request body)
+ *
+ * OpResponse (0x83) root object (24-byte fixed section):
+ *   [0:4]   status      u32 LE
+ *   [4:8]   edgeFlags   u32 LE
+ *   [8:16]  headers     bytes {relOffset u32 LE, len u32 LE} (compact binary KV list)
+ *   [16:24] payload     bytes {relOffset u32 LE, len u32 LE} (response body)
+ *
+ * Binary KV header list encoding (headers slot):
+ *   [count u16 LE]([klen u16 LE][key bytes][vlen u16 LE][val bytes])*
  */
 #ifndef ZAP_PROTOCOL_H
 #define ZAP_PROTOCOL_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdbool.h>
 
 #define ZAP_MAGIC        "ZAP\0"
-#define ZAP_HEADER_SIZE  16
-#define ZAP_ROOT_OFFSET  16
+#define ZAP_HEADER_SIZE  16u
+#define ZAP_ROOT_OFFSET  16u
 
-/* Legacy ZAP-HTTP compatibility frame types (flags >> 8) */
-#define ZAP_FRAME_REQUEST  1
-#define ZAP_FRAME_RESPONSE 2
+#define ZAP_VERSION_1    1u
+#define ZAP_VERSION_2    2u
 
 /* Native Binary SQL ZAP opcodes (flags >> 8, zero HTTP, zero JSON) */
-#define ZAP_OP_SQL_QUERY    0x10
-#define ZAP_OP_SQL_EXEC     0x11
-#define ZAP_OP_SQL_BEGIN    0x12
-#define ZAP_OP_SQL_COMMIT   0x13
-#define ZAP_OP_SQL_ROLLBACK 0x14
-#define ZAP_OP_SQL_PING     0x15
-#define ZAP_OP_SQL_RESP     0x1F
+#define ZAP_OP_SQL_QUERY    0x10u
+#define ZAP_OP_SQL_EXEC     0x11u
+#define ZAP_OP_SQL_BEGIN    0x12u
+#define ZAP_OP_SQL_COMMIT   0x13u
+#define ZAP_OP_SQL_ROLLBACK 0x14u
+#define ZAP_OP_SQL_PING     0x15u
+#define ZAP_OP_SQL_RESP     0x1Fu
+
+/* Pure Native Binary ZAP v2 operation message types (flags >> 8) */
+#define ZAP_MSG_OP_REQUEST  0x82u
+#define ZAP_MSG_OP_RESPONSE 0x83u
 
 /* Native Binary SQL request flags */
 #define ZAP_SQL_FLAG_READ_ONLY  0x00000001u
@@ -75,23 +103,24 @@
 #define ZAP_BIN_RESP_RESERVED   40  /* u64 LE reserved */
 #define ZAP_BIN_RESP_SLOTSIZE   48
 
-/* Legacy ZAP-HTTP request root object slots */
-#define ZAP_REQ_METHOD   0
-#define ZAP_REQ_TARGET   8
-#define ZAP_REQ_PROTO    16
-#define ZAP_REQ_HEADERS  24
-#define ZAP_REQ_BODY     32
-#define ZAP_REQ_TRAILER  40
-#define ZAP_REQ_SLOTSIZE 48
+/* Pure Native Binary ZAP v2 OpRequest (0x82) root object field offsets */
+#define ZAP_OP_REQ_IS_ADMIN     0u    /* bool (1) */
+#define ZAP_OP_REQ_EDGE_FLAGS   4u    /* u32 LE */
+#define ZAP_OP_REQ_PERMISSIONS  8u    /* i64 LE */
+#define ZAP_OP_REQ_OP_ID        16u   /* text slot */
+#define ZAP_OP_REQ_TENANT_ID    24u   /* text slot */
+#define ZAP_OP_REQ_USER_ID      32u   /* text slot */
+#define ZAP_OP_REQ_STREAM_ID    40u   /* text slot */
+#define ZAP_OP_REQ_HEADERS      48u   /* bytes slot (binary KV list) */
+#define ZAP_OP_REQ_PAYLOAD      56u   /* bytes slot (body) */
+#define ZAP_OP_REQ_SLOTSIZE     64u
 
-/* Legacy ZAP-HTTP response root object slots */
-#define ZAP_RESP_STATUS   0   /* u16 scalar */
-#define ZAP_RESP_REASON   8
-#define ZAP_RESP_PROTO    16
-#define ZAP_RESP_HEADERS  24
-#define ZAP_RESP_BODY     32
-#define ZAP_RESP_TRAILER  40
-#define ZAP_RESP_SLOTSIZE 48
+/* Pure Native Binary ZAP v2 OpResponse (0x83) root object field offsets */
+#define ZAP_OP_RESP_STATUS      0u    /* u32 LE */
+#define ZAP_OP_RESP_EDGE_FLAGS  4u    /* u32 LE */
+#define ZAP_OP_RESP_HEADERS     8u    /* bytes slot (binary KV list) */
+#define ZAP_OP_RESP_PAYLOAD     16u   /* bytes slot (body) */
+#define ZAP_OP_RESP_SLOTSIZE    24u
 
 /* little-endian scalars (frame body) */
 static inline uint16_t zap_rd_u16(const uint8_t *b) {
@@ -173,38 +202,168 @@ static inline int zap_frame_header(const uint8_t *f, uint32_t flen,
  * Validate a frame's header and require want_type.
  * Returns 0 on success, -1 if the frame is malformed or not want_type.
  */
-static inline int zap_frame_root(const uint8_t *f, uint32_t flen, int want_type,
-                                 uint32_t *root_out, uint32_t *size_out) {
-    uint16_t type;
-    if (zap_frame_header(f, flen, &type, root_out, size_out) < 0)
-        return -1;
-    if (type != (uint16_t)want_type)
-        return -1;
-    return 0;
+static inline int
+zap_frame_root(const uint8_t *f, uint32_t flen, uint16_t want_type,
+			   uint32_t *root_out, uint32_t *size_out)
+{
+	uint16_t	type;
+
+	if (zap_frame_header(f, flen, &type, root_out, size_out) < 0)
+		return -1;
+	if (type != want_type)
+		return -1;
+	return 0;
 }
 
 /*
- * Read a text/bytes field at a root object slot, zero-copy. Returns a pointer
- * into f and sets *len_out, or NULL for a null/out-of-range field.
+ * Read a text/bytes field at a root object slot, zero-copy and overflow-safe.
+ * Returns a pointer into f and sets *len_out, or NULL for a null/out-of-range
+ * field.
  */
-static inline const uint8_t *zap_read_var(const uint8_t *f, uint32_t size,
-                                          uint32_t root, int field_off,
-                                          uint32_t *len_out) {
-    uint32_t slot = root + field_off, rel, len, abs;
+static inline const uint8_t *
+zap_read_var(const uint8_t *f, uint32_t size,
+			 uint32_t root, uint32_t field_off,
+			 uint32_t *len_out)
+{
+	uint32_t	slot,
+				rel,
+				len,
+				abs;
 
-    if (slot + 8 > size) { *len_out = 0; return NULL; }
-    rel = zap_rd_u32(f + slot);
-    if (rel == 0) { *len_out = 0; return NULL; }
-    len = zap_rd_u32(f + slot + 4);
-    abs = slot + rel;
-    if (abs < ZAP_HEADER_SIZE || abs + len > size) { *len_out = 0; return NULL; }
+	if (field_off > size || root > size - field_off)
+	{
+		*len_out = 0;
+		return NULL;
+	}
+	slot = root + field_off;
+	if (size - slot < 8u)
+	{
+		*len_out = 0;
+		return NULL;
+	}
+	rel = zap_rd_u32(f + slot);
+	if (rel == 0)
+	{
+		*len_out = 0;
+		return NULL;
+	}
+	len = zap_rd_u32(f + slot + 4);
+	if (rel > size - slot)
+	{
+		*len_out = 0;
+		return NULL;
+	}
+	abs = slot + rel;
+	if (abs < ZAP_HEADER_SIZE || len > size - abs)
+	{
+		*len_out = 0;
+		return NULL;
+	}
 
-    *len_out = len;
-    return f + abs;
+	*len_out = len;
+	return f + abs;
 }
 
-static inline bool zap_is_native_sql_op(uint16_t type) {
-    return type >= ZAP_OP_SQL_QUERY && type <= ZAP_OP_SQL_PING;
+/*
+ * Validate a compact binary KV header list:
+ *   [count u16 LE]([klen u16 LE][key][vlen u16 LE][val])*
+ * Returns 0 on valid (or empty) headers, -1 if truncated/malformed.
+ */
+static inline int
+zap_validate_headers(const uint8_t *hdr, uint32_t hdr_len)
+{
+	uint16_t	count,
+				i;
+	uint32_t	off;
+
+	if (hdr == NULL || hdr_len == 0)
+		return 0;
+	if (hdr_len < 2u)
+		return -1;
+	count = zap_rd_u16(hdr);
+	off = 2u;
+	for (i = 0; i < count; i++)
+	{
+		uint32_t	klen,
+					vlen;
+
+		if (hdr_len - off < 2u)
+			return -1;
+		klen = zap_rd_u16(hdr + off);
+		off += 2u;
+		if (hdr_len - off < klen + 2u)
+			return -1;
+		off += klen;
+		vlen = zap_rd_u16(hdr + off);
+		off += 2u;
+		if (hdr_len - off < vlen)
+			return -1;
+		off += vlen;
+	}
+	return 0;
+}
+
+/*
+ * Extract the route path from an OpRequest opId ("METHOD /path?q" or "/path").
+ * Strips any query/fragment suffix, requires a leading '/', and rejects paths
+ * that do not fit in path_cap. Returns 0 on success, -1 if invalid.
+ */
+static inline int
+zap_extract_op_path(const uint8_t *op_id, uint32_t op_id_len,
+					char *path_out, size_t path_cap)
+{
+	uint32_t	i = 0,
+				start,
+				end,
+				plen;
+
+	if (path_out == NULL || path_cap < 2u)
+		return -1;
+	path_out[0] = '\0';
+	if (op_id == NULL || op_id_len == 0)
+		return -1;
+
+	while (i < op_id_len && (op_id[i] == ' ' || op_id[i] == '\t'))
+		i++;
+	if (i >= op_id_len)
+		return -1;
+
+	start = i;
+	if (op_id[start] != '/')
+	{
+		/* Expect "<METHOD> <TARGET>" */
+		while (i < op_id_len && op_id[i] != ' ' && op_id[i] != '\t')
+			i++;
+		while (i < op_id_len && (op_id[i] == ' ' || op_id[i] == '\t'))
+			i++;
+		if (i >= op_id_len)
+			return -1;
+		start = i;
+	}
+
+	if (op_id[start] != '/')
+		return -1;
+
+	end = start;
+	while (end < op_id_len &&
+		   op_id[end] != '?' && op_id[end] != '#' &&
+		   op_id[end] != ' ' && op_id[end] != '\t' &&
+		   op_id[end] != '\r' && op_id[end] != '\n')
+		end++;
+
+	plen = end - start;
+	if (plen == 0 || (size_t) plen >= path_cap)
+		return -1;
+
+	memcpy(path_out, op_id + start, plen);
+	path_out[plen] = '\0';
+	return 0;
+}
+
+static inline bool
+zap_is_native_sql_op(uint16_t type)
+{
+	return type >= ZAP_OP_SQL_QUERY && type <= ZAP_OP_SQL_PING;
 }
 
 /*

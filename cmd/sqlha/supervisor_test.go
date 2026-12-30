@@ -250,7 +250,7 @@ func baseTestConfig(nodeID, addr string) Config {
 		Password:            "superpw",
 		ReplicationUser:     "replicator",
 		ReplicationPassword: "replpw",
-		HAEndpoints:         []string{"127.0.0.1:9182"},
+		HAEndpoints:         []string{"zap+pq://127.0.0.1:9182"},
 		LeaseKey:            "/hanzo/ha/sql/writer",
 		ServiceName:         "sql",
 		LeaseTTL:            30 * time.Second,
@@ -299,7 +299,7 @@ func TestConfigParsingAndDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(cfg.HAEndpoints) != 1 || cfg.HAEndpoints[0] != "127.0.0.1:9182" {
+	if len(cfg.HAEndpoints) != 1 || cfg.HAEndpoints[0] != "zap+pq://127.0.0.1:9182" {
 		t.Fatalf("unexpected default HA endpoints: %v", cfg.HAEndpoints)
 	}
 	if cfg.LeaseKey != "/hanzo/ha/sql/writer" {
@@ -316,7 +316,7 @@ func TestConfigParsingAndDefaults(t *testing.T) {
 	}
 
 	// Custom overrides (including live-cluster QUASAR_LEASE_KEY / HANZO_HA_LEASE_KEY=/hanzo/ha/pg/writer compatibility).
-	env["QUASAR_ENDPOINTS"] = "10.0.0.1:9182, 10.0.0.2:9182"
+	env["QUASAR_ENDPOINTS"] = "zap+pq://10.0.0.1:9182, zap+pq://10.0.0.2:9182"
 	env["QUASAR_LEASE_KEY"] = "/hanzo/ha/pg/writer"
 	env["QUASAR_LEASE_TTL"] = "45s"
 	env["QUASAR_RENEW_INTERVAL"] = "10s"
@@ -338,12 +338,30 @@ func TestConfigParsingAndDefaults(t *testing.T) {
 	if cfg.LeaseKey != "/hanzo/ha/pg/writer" {
 		t.Fatalf("expected HANZO_HA_LEASE_KEY override to be honored, got %q", cfg.LeaseKey)
 	}
-	if len(cfg.HAEndpoints) != 2 || cfg.HAEndpoints[1] != "10.0.0.2:9182" {
+	if len(cfg.HAEndpoints) != 2 || cfg.HAEndpoints[1] != "zap+pq://10.0.0.2:9182" {
 		t.Fatalf("unexpected endpoints: %v", cfg.HAEndpoints)
 	}
 	if !cfg.Takeover || cfg.Durability != adapters.StandardAsync || cfg.LeaseTTL != 45*time.Second {
 		t.Fatalf("overrides not applied: %+v", cfg)
 	}
+
+	// Legacy / insecure HA endpoints rejected fail-closed.
+	for _, tc := range []struct {
+		ep   string
+		want error
+	}{
+		{"http://127.0.0.1:9182", ErrHAHTTPForbidden},
+		{"https://127.0.0.1:9182", ErrHAHTTPForbidden},
+		{"zap://127.0.0.1:9182", ErrHAPlainZAPForbidden},
+		{"127.0.0.1:2379", ErrHALegacyPortForbidden},
+		{"127.0.0.1:9183", ErrHALegacyPortForbidden},
+	} {
+		env["QUASAR_ENDPOINTS"] = tc.ep
+		if _, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil); !errors.Is(err, ErrInvalidConfig) || !errors.Is(err, tc.want) {
+			t.Fatalf("expected ErrInvalidConfig+%v for QUASAR_ENDPOINTS=%q, got %v", tc.want, tc.ep, err)
+		}
+	}
+	env["QUASAR_ENDPOINTS"] = "zap+pq://10.0.0.1:9182"
 
 	// Invalid durability rejected.
 	env["QUASAR_DURABILITY"] = "yolo_async"
@@ -836,7 +854,7 @@ func TestCanonicalSQLDataPlaneAndPQHanzodZAPFailClosed(t *testing.T) {
 
 	// Verify NewHanzodZAPStore itself also fails closed on RequirePQ without TLSConfig.
 	if _, err := NewHanzodZAPStore(HanzodZAPStoreConfig{
-		Endpoints: []string{"127.0.0.1:9182"},
+		Endpoints: []string{"zap+pq://127.0.0.1:9182"},
 		RequirePQ: true,
 	}); !errors.Is(err, ErrPQConfigRequired) {
 		t.Fatalf("expected NewHanzodZAPStore to fail closed with ErrPQConfigRequired, got %v", err)
