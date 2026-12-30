@@ -4,15 +4,103 @@
 package main
 
 import (
+	"context"
 	"crypto/mldsa"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+
+	"hanzo.ai/ha/adapters"
+	"hanzo.ai/ha/lease"
 )
+
+// NormalizeArch normalizes CPU architecture strings across Go (`arm64`/`amd64`)
+// and Rust (`aarch64`/`x86_64`) into canonical Go-style labels (`arm64`/`amd64`).
+func NormalizeArch(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case "arm64", "aarch64":
+		return "arm64"
+	case "amd64", "x86_64", "x64":
+		return "amd64"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+// LocalArch returns the canonical CPU architecture of the current process.
+func LocalArch() string {
+	return NormalizeArch(runtime.GOARCH)
+}
+
+// IsCrossArch reports whether primaryArch and localArch are both known and distinct.
+// Whenever this returns true, physical PostgreSQL replication (pg_basebackup, pg_rewind,
+// standby.signal / primary_conninfo) is strictly forbidden because PG data directories
+// and WAL binary layouts are incompatible across CPU architectures.
+func IsCrossArch(primaryArch, localArch string) bool {
+	p := NormalizeArch(primaryArch)
+	l := NormalizeArch(localArch)
+	return p != "" && l != "" && p != l
+}
+
+// LeaseMetadata is carried in lease.WriterLease.Payload (JSON) so every standby
+// discovers the authoritative primary's CPU architecture before selecting physical
+// vs logical replication.
+type LeaseMetadata struct {
+	Arch            string `json:"arch,omitempty"`
+	ReplicationMode string `json:"replication_mode,omitempty"`
+}
+
+// EncodeLeasePayload encodes normalized node CPU architecture into a compact
+// JSON payload suitable for lease.WriterLease.Payload.
+func EncodeLeasePayload(arch string) string {
+	norm := NormalizeArch(arch)
+	if norm == "" {
+		return ""
+	}
+	b, err := json.Marshal(LeaseMetadata{Arch: norm})
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// LeaseArch extracts the normalized primary CPU architecture from a Quasar lease.
+func LeaseArch(wl lease.WriterLease) string {
+	raw := strings.TrimSpace(wl.Payload)
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "{") {
+		var meta LeaseMetadata
+		if err := json.Unmarshal([]byte(raw), &meta); err == nil {
+			return NormalizeArch(meta.Arch)
+		}
+		return ""
+	}
+	return NormalizeArch(raw)
+}
+
+// StandbyCandidateInfo pairs a promotion candidate with its CPU architecture
+// and replication mode for mixed-architecture candidate discovery.
+type StandbyCandidateInfo struct {
+	adapters.StandbyCandidate
+	Arch            string          `json:"arch,omitempty"`
+	ReplicationMode ReplicationMode `json:"replication_mode,omitempty"`
+}
+
+// ArchCandidateProvider is an optional CandidateProvider extension that reports
+// per-candidate CPU architecture and replication mode alongside WAL position.
+type ArchCandidateProvider interface {
+	ArchCandidates(ctx context.Context, self StandbyCandidateInfo) ([]StandbyCandidateInfo, uint32, error)
+}
 
 func tlsBundleExists(dir string) bool {
 	if strings.TrimSpace(dir) == "" {

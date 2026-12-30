@@ -419,11 +419,40 @@ func decodeZAPLeaseRecord(resp zapLeaseWireResp) (lease.Record, error) {
 	if err := json.Unmarshal(resp.Value, &wl); err != nil {
 		return lease.Record{}, fmt.Errorf("sqlha/zap decode lease: %w", err)
 	}
+	// Bridge top-level "arch" emitted by hanzod's HaWriterLease into wl.Payload
+	// when Payload does not already carry arch metadata.
+	if LeaseArch(wl) == "" {
+		var raw struct {
+			Arch string `json:"arch"`
+		}
+		if err := json.Unmarshal(resp.Value, &raw); err == nil {
+			if arch := NormalizeArch(raw.Arch); arch != "" {
+				wl.Payload = EncodeLeasePayload(arch)
+			}
+		}
+	}
 	return lease.Record{
 		Lease:  wl,
 		ModRev: resp.ModRev,
 		Exists: true,
 	}, nil
+}
+
+func encodeZAPLeaseValue(next lease.WriterLease) ([]byte, error) {
+	arch := LeaseArch(next)
+	if arch == "" {
+		return json.Marshal(next)
+	}
+	// Emit both canonical WriterLease fields (including payload) and top-level "arch"
+	// so hanzod (HaWriterLease.arch) and hanzo-sql-ha (LeaseArch) interoperate directly.
+	wire := struct {
+		lease.WriterLease
+		Arch string `json:"arch,omitempty"`
+	}{
+		WriterLease: next,
+		Arch:        arch,
+	}
+	return json.Marshal(wire)
 }
 
 // Get reads the current lease record over native Pure-PQ binary ZAP (:9182).
@@ -440,7 +469,7 @@ func (s *HanzodZAPStore) Create(ctx context.Context, key string, next lease.Writ
 	if next.Epoch == 0 || strings.TrimSpace(next.Node) == "" {
 		return false, lease.Record{}, fmt.Errorf("%w: positive epoch and node required", lease.ErrInvalidConfig)
 	}
-	val, err := json.Marshal(next)
+	val, err := encodeZAPLeaseValue(next)
 	if err != nil {
 		return false, lease.Record{}, err
 	}
@@ -460,7 +489,7 @@ func (s *HanzodZAPStore) CompareAndSwap(ctx context.Context, key string, expecte
 	if next.Epoch == 0 || strings.TrimSpace(next.Node) == "" {
 		return false, lease.Record{}, fmt.Errorf("%w: positive epoch and node required", lease.ErrInvalidConfig)
 	}
-	val, err := json.Marshal(next)
+	val, err := encodeZAPLeaseValue(next)
 	if err != nil {
 		return false, lease.Record{}, err
 	}

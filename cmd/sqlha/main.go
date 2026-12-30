@@ -99,6 +99,7 @@ func main() {
 
 	logger.Info("starting hanzo-sql-ha supervisor (native Quasar consensus over Pure-PQ ZAP)",
 		"node", cfg.NodeID,
+		"arch", cfg.Arch,
 		"domain", cfg.Domain,
 		"advertise", cfg.AdvertiseAddr,
 		"data_dir", cfg.DataDir,
@@ -112,6 +113,7 @@ func main() {
 		"renew_interval", cfg.RenewInterval.String(),
 		"takeover", cfg.Takeover,
 		"durability", cfg.Durability,
+		"logical_publication", cfg.LogicalPublication,
 		"zap_pq_listen", cfg.ZAPPQListen,
 		"zap_pure_pq", cfg.ZAPPurePQ,
 	)
@@ -119,10 +121,14 @@ func main() {
 	sqlExec := newSQLDBExecutor(cfg)
 	defer sqlExec.Close()
 
+	logicalCtrl := newPGLogicalReplicationController(cfg, logger)
+	defer logicalCtrl.Close()
+
 	proc := newOSProcessController(cfg, logger)
 
 	sup, err := NewSupervisor(cfg, store, sqlExec, proc, SupervisorOptions{
-		Logger: logger,
+		LogicalRepl: logicalCtrl,
+		Logger:      logger,
 	})
 	if err != nil {
 		logger.Error("failed to initialize supervisor", "err", err)
@@ -196,9 +202,9 @@ func startHealthServer(addr string, sup *Supervisor, logger *slog.Logger) *http.
 	})
 	mux.HandleFunc("/replica", func(w http.ResponseWriter, _ *http.Request) {
 		st := sup.Status()
-		if st.Role == RoleStandby {
+		if st.Role == RoleStandby || st.Role == RoleLogicalStandby {
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("replica\n"))
+			_, _ = fmt.Fprintf(w, "replica (%s)\n", st.Role)
 			return
 		}
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -206,7 +212,7 @@ func startHealthServer(addr string, sup *Supervisor, logger *slog.Logger) *http.
 	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		st := sup.Status()
-		if st.Role == RolePrimary || st.Role == RoleStandby {
+		if st.Role == RolePrimary || st.Role == RoleStandby || st.Role == RoleLogicalStandby {
 			w.WriteHeader(http.StatusOK)
 			_, _ = fmt.Fprintf(w, "ok (%s)\n", st.Role)
 			return

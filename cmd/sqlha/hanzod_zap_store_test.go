@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -321,5 +322,40 @@ func TestHanzodZAPStorePersistentPoolReconnectAndSupervisor(t *testing.T) {
 		}); !errors.Is(err, tc.want) {
 			t.Fatalf("NewHanzodZAPStore(%q) = %v, want %v", tc.ep, err, tc.want)
 		}
+	}
+}
+
+func TestHanzodZAPStoreLeaseArchWireInterop(t *testing.T) {
+	// 1. Payload-carrying lease emits both payload and top-level "arch" for hanzod interop.
+	wl := lease.WriterLease{
+		Key:     "/hanzo/ha/pg/writer",
+		Node:    "sql-dgx",
+		Addr:    "10.0.0.19:5432",
+		Epoch:   3,
+		Payload: EncodeLeasePayload("aarch64"),
+	}
+	raw, err := encodeZAPLeaseValue(wl)
+	if err != nil {
+		t.Fatalf("encodeZAPLeaseValue: %v", err)
+	}
+	if !strings.Contains(string(raw), `"arch":"arm64"`) {
+		t.Fatalf("expected top-level arch=arm64 in wire JSON, got %s", string(raw))
+	}
+	rec, err := decodeZAPLeaseRecord(zapLeaseWireResp{OK: true, Exists: true, ModRev: 7, Value: raw})
+	if err != nil {
+		t.Fatalf("decodeZAPLeaseRecord: %v", err)
+	}
+	if got := LeaseArch(rec.Lease); got != "arm64" {
+		t.Fatalf("expected decoded LeaseArch=arm64, got %q", got)
+	}
+
+	// 2. Legacy/hanzod wire JSON carrying ONLY top-level "arch" bridges into WriterLease.Payload.
+	hanzodJSON := []byte(`{"key":"/hanzo/ha/pg/writer","node":"evo","addr":"10.0.0.57:5432","arch":"x86_64","epoch":4}`)
+	rec2, err := decodeZAPLeaseRecord(zapLeaseWireResp{OK: true, Exists: true, ModRev: 8, Value: hanzodJSON})
+	if err != nil {
+		t.Fatalf("decodeZAPLeaseRecord(hanzod): %v", err)
+	}
+	if got := LeaseArch(rec2.Lease); got != "amd64" {
+		t.Fatalf("expected bridged LeaseArch=amd64 from hanzod top-level arch, got %q", got)
 	}
 }

@@ -79,15 +79,17 @@ var (
 type Role string
 
 const (
-	RoleUnknown Role = "unknown"
-	RolePrimary Role = "primary"
-	RoleStandby Role = "standby"
-	RoleDemoted Role = "demoted"
+	RoleUnknown        Role = "unknown"
+	RolePrimary        Role = "primary"
+	RoleStandby        Role = "standby"
+	RoleLogicalStandby Role = "logical_standby"
+	RoleDemoted        Role = "demoted"
 )
 
 // Config holds canonical Hanzo SQL HA configuration loaded strictly from SQL_*, QUASAR_*, and ZAP_* env vars.
 type Config struct {
 	NodeID              string
+	Arch                string
 	AdvertiseAddr       string
 	DataDir             string
 	ConfigFile          string
@@ -98,6 +100,13 @@ type Config struct {
 	Password            string
 	ReplicationUser     string
 	ReplicationPassword string
+
+	// Mixed-architecture PostgreSQL 19.0 logical replication configuration.
+	LogicalPublication        string
+	LogicalSeqRefreshInterval time.Duration
+	LogicalTLSCA              string
+	LogicalTLSCert            string
+	LogicalTLSKey             string
 
 	HAEndpoints   []string
 	LeaseKey      string
@@ -148,30 +157,36 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 	sqlPlane := sqlDataPlane()
 
 	cfg := Config{
-		NodeID:               get("SQL_NODE_ID"),
-		AdvertiseAddr:        get("SQL_ADVERTISE_ADDR"),
-		DataDir:              defaultIfEmpty(get("SQL_DATA"), defaultSQLData),
-		ConfigFile:           defaultIfEmpty(get("SQL_CONFIG_FILE"), defaultSQLConfigFile),
-		SocketDir:            defaultIfEmpty(get("SQL_SOCKET_DIR"), defaultSQLSocketDir),
-		Port:                 defaultSQLPort,
-		User:                 get("SQL_USER"),
-		DB:                   defaultIfEmpty(get("SQL_DB"), defaultSQLDB),
-		Password:             get("SQL_PASSWORD"),
-		ReplicationUser:      get("SQL_REPLICATION_USER"),
-		ReplicationPassword:  get("SQL_REPLICATION_PASSWORD"),
-		HAEndpoints:          splitCSV(defaultIfEmpty(get("QUASAR_ENDPOINTS"), defaultHAEndpoints)),
-		LeaseKey:             defaultIfEmpty(get("QUASAR_LEASE_KEY"), defaultIfEmpty(get("HANZO_HA_LEASE_KEY"), canonicalSQLLeaseKey(sqlPlane))),
-		Domain:               sqlPlane.Domain,
-		ServiceName:          defaultIfEmpty(get("QUASAR_SERVICE"), defaultHAService),
-		LeaseTTL:             defaultHALeaseTTL,
-		RenewInterval:        defaultHARenewEvery,
-		Takeover:             false,
-		Durability:           adapters.FinancialSyncStrict,
-		HealthAddr:           defaultIfEmpty(get("QUASAR_HEALTH_ADDR"), defaultHAHealthAddr),
-		HATLSCert:            get("QUASAR_TLS_CERT"),
-		HATLSKey:             get("QUASAR_TLS_KEY"),
-		HATLSCA:              get("QUASAR_TLS_CA"),
-		HATLSServer:          get("QUASAR_TLS_SERVER_NAME"),
+		NodeID:                    get("SQL_NODE_ID"),
+		Arch:                      NormalizeArch(defaultIfEmpty(defaultIfEmpty(get("SQL_NODE_ARCH"), get("HANZO_NODE_ARCH")), LocalArch())),
+		AdvertiseAddr:             get("SQL_ADVERTISE_ADDR"),
+		DataDir:                   defaultIfEmpty(get("SQL_DATA"), defaultSQLData),
+		ConfigFile:                defaultIfEmpty(get("SQL_CONFIG_FILE"), defaultSQLConfigFile),
+		SocketDir:                 defaultIfEmpty(get("SQL_SOCKET_DIR"), defaultSQLSocketDir),
+		Port:                      defaultSQLPort,
+		User:                      get("SQL_USER"),
+		DB:                        defaultIfEmpty(get("SQL_DB"), defaultSQLDB),
+		Password:                  get("SQL_PASSWORD"),
+		ReplicationUser:           get("SQL_REPLICATION_USER"),
+		ReplicationPassword:       get("SQL_REPLICATION_PASSWORD"),
+		LogicalPublication:        defaultIfEmpty(get("SQL_LOGICAL_PUBLICATION"), defaultLogicalPublication),
+		LogicalSeqRefreshInterval: defaultLogicalSeqRefresh,
+		LogicalTLSCA:              get("SQL_REPLICATION_TLS_CA"),
+		LogicalTLSCert:            get("SQL_REPLICATION_TLS_CERT"),
+		LogicalTLSKey:             get("SQL_REPLICATION_TLS_KEY"),
+		HAEndpoints:               splitCSV(defaultIfEmpty(get("QUASAR_ENDPOINTS"), defaultHAEndpoints)),
+		LeaseKey:                  defaultIfEmpty(get("QUASAR_LEASE_KEY"), defaultIfEmpty(get("HANZO_HA_LEASE_KEY"), canonicalSQLLeaseKey(sqlPlane))),
+		Domain:                    sqlPlane.Domain,
+		ServiceName:               defaultIfEmpty(get("QUASAR_SERVICE"), defaultHAService),
+		LeaseTTL:                  defaultHALeaseTTL,
+		RenewInterval:             defaultHARenewEvery,
+		Takeover:                  false,
+		Durability:                adapters.FinancialSyncStrict,
+		HealthAddr:                defaultIfEmpty(get("QUASAR_HEALTH_ADDR"), defaultHAHealthAddr),
+		HATLSCert:                 get("QUASAR_TLS_CERT"),
+		HATLSKey:                  get("QUASAR_TLS_KEY"),
+		HATLSCA:                   get("QUASAR_TLS_CA"),
+		HATLSServer:               get("QUASAR_TLS_SERVER_NAME"),
 		HARequirePQ:          true,
 		HAPurePQ:             true,
 		ZAPPQListen:          get("ZAP_LISTEN"),
@@ -263,6 +278,13 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 			return Config{}, fmt.Errorf("%w: invalid QUASAR_DURABILITY %q (want %q or %q)",
 				ErrInvalidConfig, rawDur, adapters.FinancialSyncStrict, adapters.StandardAsync)
 		}
+	}
+	if rawSeqRefresh := get("SQL_LOGICAL_SEQ_REFRESH_INTERVAL"); rawSeqRefresh != "" {
+		d, err := time.ParseDuration(rawSeqRefresh)
+		if err != nil || d <= 0 {
+			return Config{}, fmt.Errorf("%w: invalid SQL_LOGICAL_SEQ_REFRESH_INTERVAL %q", ErrInvalidConfig, rawSeqRefresh)
+		}
+		cfg.LogicalSeqRefreshInterval = d
 	}
 	if strings.EqualFold(cfg.HealthAddr, "off") || strings.EqualFold(cfg.HealthAddr, "none") {
 		cfg.HealthAddr = ""
@@ -361,6 +383,11 @@ func (c Config) Validate() error {
 	if c.ZAPPQListen != "" {
 		if c.ZAPTLSCert == "" || c.ZAPTLSKey == "" || c.ZAPTLSCA == "" {
 			return fmt.Errorf("%w: ZAP_LISTEN requires ZAP_TLS_CERT, ZAP_TLS_KEY, and ZAP_TLS_CA (zero plaintext or one-way TLS fallback)", ErrInvalidConfig)
+		}
+	}
+	if c.LogicalPublication != "" {
+		if err := ValidatePGIdentifier(c.LogicalPublication); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -489,37 +516,47 @@ type CandidateProvider interface {
 
 // SupervisorStatus is a concurrency-safe snapshot of the supervisor's state.
 type SupervisorStatus struct {
-	NodeID           string                  `json:"node_id"`
-	Domain           quasarha.Domain         `json:"domain,omitempty"`
-	AdvertiseAddr    string                  `json:"advertise_addr"`
-	Role             Role                    `json:"role"`
-	WriteAuthorized  bool                    `json:"write_authorized"`
-	Epoch            uint64                  `json:"epoch"`
-	FencedEpoch      uint64                  `json:"fenced_epoch"`
-	LeaseOwner       string                  `json:"lease_owner,omitempty"`
-	LeaseAddr        string                  `json:"lease_addr,omitempty"`
-	FollowingPrimary string                  `json:"following_primary,omitempty"`
-	ReplayLSN        string                  `json:"replay_lsn,omitempty"`
-	TimelineID       uint32                  `json:"timeline_id,omitempty"`
-	Durability       adapters.DurabilityMode `json:"durability"`
-	LastError        string                  `json:"last_error,omitempty"`
+	NodeID               string                  `json:"node_id"`
+	Arch                 string                  `json:"arch,omitempty"`
+	PrimaryArch          string                  `json:"primary_arch,omitempty"`
+	Domain               quasarha.Domain         `json:"domain,omitempty"`
+	AdvertiseAddr        string                  `json:"advertise_addr"`
+	Role                 Role                    `json:"role"`
+	ReplicationMode      ReplicationMode         `json:"replication_mode,omitempty"`
+	WriteAuthorized      bool                    `json:"write_authorized"`
+	Epoch                uint64                  `json:"epoch"`
+	FencedEpoch          uint64                  `json:"fenced_epoch"`
+	LeaseOwner           string                  `json:"lease_owner,omitempty"`
+	LeaseAddr            string                  `json:"lease_addr,omitempty"`
+	FollowingPrimary     string                  `json:"following_primary,omitempty"`
+	ReplayLSN            string                  `json:"replay_lsn,omitempty"`
+	TimelineID           uint32                  `json:"timeline_id,omitempty"`
+	LogicalLagBytes      int64                   `json:"logical_lag_bytes,omitempty"`
+	LogicalSubscriptions int                     `json:"logical_subscriptions,omitempty"`
+	LogicalDatabases     []string                `json:"logical_databases,omitempty"`
+	Durability           adapters.DurabilityMode `json:"durability"`
+	LastError            string                  `json:"last_error,omitempty"`
 }
 
 // Supervisor manages a local Hanzo SQL (`sqld`) instance using Hanzo HA Quasar consensus leases,
-// monotonic `hanzo_ha_fence` epochs, fail-closed demotion, highest-LSN standby promotion, and sql-rewind rejoin.
+// monotonic `hanzo_ha_fence` epochs, fail-closed demotion, highest-LSN standby promotion,
+// same-arch sql-rewind rejoin, and cross-arch PostgreSQL 19.0 logical replication.
 type Supervisor struct {
-	cfg        Config
-	store      lease.Store
-	sqlExec    adapters.SQLExecutor
-	proc       ProcessController
-	candidates CandidateProvider
-	durability adapters.DurabilityPolicy
-	override   *adapters.OperatorOverride
-	now        func() time.Time
-	logger     *slog.Logger
+	cfg         Config
+	store       lease.Store
+	sqlExec     adapters.SQLExecutor
+	proc        ProcessController
+	logicalRepl LogicalReplicationController
+	candidates  CandidateProvider
+	durability  adapters.DurabilityPolicy
+	override    *adapters.OperatorOverride
+	now         func() time.Time
+	logger      *slog.Logger
 
 	mu               sync.RWMutex
 	role             Role
+	replicationMode  ReplicationMode
+	primaryArch      string
 	writeAuthorized  bool
 	activeLease      lease.WriterLease
 	hasLease         bool
@@ -529,15 +566,20 @@ type Supervisor struct {
 	followingAddr    string
 	replayLSN        string
 	timelineID       uint32
+	logicalLagBytes  int64
+	logicalSubs      int
+	logicalDatabases []string
+	lastSeqRefresh   time.Time
 	lastErr          string
 }
 
 // SupervisorOptions configures optional collaborators for Supervisor (mainly for testing and custom overrides).
 type SupervisorOptions struct {
-	Candidates CandidateProvider
-	Override   *adapters.OperatorOverride
-	Now        func() time.Time
-	Logger     *slog.Logger
+	Candidates  CandidateProvider
+	LogicalRepl LogicalReplicationController
+	Override    *adapters.OperatorOverride
+	Now         func() time.Time
+	Logger      *slog.Logger
 }
 
 // NewSupervisor constructs a validated Quasar HA Hanzo SQL supervisor.
@@ -563,6 +605,16 @@ func NewSupervisor(
 	if cfg.Domain == "" {
 		cfg.Domain = sqlDataPlane().Domain
 	}
+	cfg.Arch = NormalizeArch(cfg.Arch)
+	if cfg.Arch == "" {
+		cfg.Arch = LocalArch()
+	}
+	if strings.TrimSpace(cfg.LogicalPublication) == "" {
+		cfg.LogicalPublication = defaultLogicalPublication
+	}
+	if cfg.LogicalSeqRefreshInterval <= 0 {
+		cfg.LogicalSeqRefreshInterval = defaultLogicalSeqRefresh
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -572,11 +624,12 @@ func NewSupervisor(
 		logger = slog.Default()
 	}
 	return &Supervisor{
-		cfg:        cfg,
-		store:      store,
-		sqlExec:    sqlExec,
-		proc:       proc,
-		candidates: opts.Candidates,
+		cfg:         cfg,
+		store:       store,
+		sqlExec:     sqlExec,
+		proc:        proc,
+		logicalRepl: opts.LogicalRepl,
+		candidates:  opts.Candidates,
 		durability: adapters.DurabilityPolicy{
 			Mode:            cfg.Durability,
 			MinSyncStandbys: 1,
@@ -592,24 +645,37 @@ func NewSupervisor(
 func (s *Supervisor) Status() SupervisorStatus {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	var dbs []string
+	if len(s.logicalDatabases) > 0 {
+		dbs = append([]string(nil), s.logicalDatabases...)
+	}
 	st := SupervisorStatus{
-		NodeID:           s.cfg.NodeID,
-		Domain:           s.cfg.Domain,
-		AdvertiseAddr:    s.cfg.AdvertiseAddr,
-		Role:             s.role,
-		WriteAuthorized:  s.writeAuthorized,
-		Epoch:            s.highWaterEpoch,
-		FencedEpoch:      s.fencedEpoch,
-		FollowingPrimary: s.followingPrimary,
-		ReplayLSN:        s.replayLSN,
-		TimelineID:       s.timelineID,
-		Durability:       s.cfg.Durability,
-		LastError:        s.lastErr,
+		NodeID:               s.cfg.NodeID,
+		Arch:                 s.cfg.Arch,
+		PrimaryArch:          s.primaryArch,
+		Domain:               s.cfg.Domain,
+		AdvertiseAddr:        s.cfg.AdvertiseAddr,
+		Role:                 s.role,
+		ReplicationMode:      s.replicationMode,
+		WriteAuthorized:      s.writeAuthorized,
+		Epoch:                s.highWaterEpoch,
+		FencedEpoch:          s.fencedEpoch,
+		FollowingPrimary:     s.followingPrimary,
+		ReplayLSN:            s.replayLSN,
+		TimelineID:           s.timelineID,
+		LogicalLagBytes:      s.logicalLagBytes,
+		LogicalSubscriptions: s.logicalSubs,
+		LogicalDatabases:     dbs,
+		Durability:           s.cfg.Durability,
+		LastError:            s.lastErr,
 	}
 	if s.hasLease {
 		st.Epoch = s.activeLease.Epoch
 		st.LeaseOwner = s.activeLease.Node
 		st.LeaseAddr = s.activeLease.Addr
+		if st.PrimaryArch == "" {
+			st.PrimaryArch = LeaseArch(s.activeLease)
+		}
 	}
 	return st
 }
@@ -716,6 +782,7 @@ func (s *Supervisor) handleBootstrap(ctx context.Context, now time.Time) error {
 		TTLSec:    int(s.cfg.LeaseTTL.Seconds()),
 		UpdatedAt: now,
 		ExpiresAt: now.Add(s.cfg.LeaseTTL),
+		Payload:   EncodeLeasePayload(s.cfg.Arch),
 	}
 
 	ok, latest, err := s.store.Create(ctx, s.cfg.LeaseKey, wl)
@@ -752,6 +819,8 @@ func (s *Supervisor) handleBootstrap(ctx context.Context, now time.Time) error {
 
 	s.mu.Lock()
 	s.role = RolePrimary
+	s.replicationMode = ""
+	s.primaryArch = s.cfg.Arch
 	s.writeAuthorized = true
 	s.activeLease = wl
 	s.hasLease = true
@@ -761,6 +830,8 @@ func (s *Supervisor) handleBootstrap(ctx context.Context, now time.Time) error {
 	s.fencedEpoch = wl.Epoch
 	s.followingPrimary = ""
 	s.followingAddr = ""
+	s.logicalLagBytes = 0
+	s.logicalSubs = 0
 	s.lastErr = ""
 	s.mu.Unlock()
 	return nil
@@ -769,8 +840,8 @@ func (s *Supervisor) handleBootstrap(ctx context.Context, now time.Time) error {
 func (s *Supervisor) maintainPrimary(ctx context.Context, rec lease.Record, now time.Time) error {
 	wl := rec.Lease
 
-	// Renew lease when due.
-	if now.Sub(wl.UpdatedAt) >= s.cfg.RenewInterval || wl.ExpiresAt.Sub(now) <= s.cfg.LeaseTTL/2 {
+	// Renew lease when due (or if lease lacks our CPU arch metadata).
+	if now.Sub(wl.UpdatedAt) >= s.cfg.RenewInterval || wl.ExpiresAt.Sub(now) <= s.cfg.LeaseTTL/2 || LeaseArch(wl) != s.cfg.Arch {
 		renewed := lease.WriterLease{
 			Key:       s.cfg.LeaseKey,
 			Node:      s.cfg.NodeID,
@@ -779,6 +850,7 @@ func (s *Supervisor) maintainPrimary(ctx context.Context, rec lease.Record, now 
 			TTLSec:    int(s.cfg.LeaseTTL.Seconds()),
 			UpdatedAt: now,
 			ExpiresAt: now.Add(s.cfg.LeaseTTL),
+			Payload:   EncodeLeasePayload(s.cfg.Arch),
 		}
 		ok, latest, err := s.store.CompareAndSwap(ctx, s.cfg.LeaseKey, rec.ModRev, renewed)
 		if err != nil {
@@ -812,6 +884,8 @@ func (s *Supervisor) maintainPrimary(ctx context.Context, rec lease.Record, now 
 
 	s.mu.Lock()
 	s.role = RolePrimary
+	s.replicationMode = ""
+	s.primaryArch = s.cfg.Arch
 	s.writeAuthorized = true
 	s.activeLease = wl
 	s.hasLease = true
@@ -821,6 +895,8 @@ func (s *Supervisor) maintainPrimary(ctx context.Context, rec lease.Record, now 
 	s.fencedEpoch = wl.Epoch
 	s.followingPrimary = ""
 	s.followingAddr = ""
+	s.logicalLagBytes = 0
+	s.logicalSubs = 0
 	s.lastErr = ""
 	s.mu.Unlock()
 	return nil
@@ -878,6 +954,17 @@ func (s *Supervisor) ensurePrimaryFenced(ctx context.Context, wl lease.WriterLea
 			s.logger.Info("terminated stale writer backends on epoch transition",
 				"node", s.cfg.NodeID, "epoch", wl.Epoch, "terminated", terminated)
 		}
+		// Ensure primary-side PG 19.0 logical replication publication (FOR ALL TABLES, ALL SEQUENCES)
+		// and REPLICA IDENTITY FULL on PK-less tables for any cross-architecture standbys.
+		if s.logicalRepl != nil {
+			dbs, lerr := s.logicalRepl.EnsurePrimaryPublications(ctx, s.cfg.LogicalPublication)
+			if lerr != nil {
+				return fmt.Errorf("sqlha: ensure logical publications on primary: %w", lerr)
+			}
+			s.mu.Lock()
+			s.logicalDatabases = dbs
+			s.mu.Unlock()
+		}
 		return nil
 	}
 
@@ -926,10 +1013,25 @@ func (s *Supervisor) demoteFailClosed(ctx context.Context, reason string) error 
 	return errors.Join(errs...)
 }
 
-func (s *Supervisor) maintainStandby(ctx context.Context, primary lease.WriterLease) error {
-	role := s.currentRole()
+func (s *Supervisor) isCrossArchPrimary(primary lease.WriterLease) (bool, string) {
+	primaryArch := LeaseArch(primary)
+	return IsCrossArch(primaryArch, s.cfg.Arch), primaryArch
+}
 
-	// Demoted former primary MUST run pg_rewind against the new Quasar lease holder before rejoining.
+func (s *Supervisor) maintainStandby(ctx context.Context, primary lease.WriterLease) error {
+	// HARD CROSS-ARCH PHYSICAL GUARD:
+	// Whenever primary.Arch != "" && local.Arch != "" && primary.Arch != local.Arch,
+	// NEVER run pg_basebackup, pg_rewind, or write standby.signal / primary_conninfo.
+	// Transition directly to PostgreSQL 19.0 Logical Standby Mode instead.
+	if crossArch, primaryArch := s.isCrossArchPrimary(primary); crossArch {
+		return s.maintainLogicalStandby(ctx, primary, primaryArch)
+	}
+
+	role := s.currentRole()
+	primaryArch := LeaseArch(primary)
+
+	// Demoted former primary on the SAME architecture MUST run pg_rewind against
+	// the new Quasar lease holder before rejoining as a physical standby.
 	if role == RoleDemoted {
 		return s.rejoinDemotedAsStandby(ctx, primary)
 	}
@@ -955,14 +1057,18 @@ func (s *Supervisor) maintainStandby(ctx context.Context, primary lease.WriterLe
 		}
 		s.mu.Lock()
 		s.role = RoleStandby
+		s.replicationMode = ReplicationModePhysical
+		s.primaryArch = primaryArch
 		s.writeAuthorized = false
 		s.followingPrimary = primary.Node
 		s.followingAddr = primary.Addr
+		s.logicalLagBytes = 0
+		s.logicalSubs = 0
 		s.lastErr = ""
 		s.mu.Unlock()
 	}
 
-	// Monitor WAL replay LSN on standby.
+	// Monitor WAL replay LSN on physical standby.
 	if lsn, timeline, err := s.readStandbyProgress(ctx); err == nil {
 		s.mu.Lock()
 		s.replayLSN = lsn
@@ -972,9 +1078,108 @@ func (s *Supervisor) maintainStandby(ctx context.Context, primary lease.WriterLe
 	return nil
 }
 
+// maintainLogicalStandby runs cross-architecture PostgreSQL 19.0 logical standby mode.
+// It strictly forbids pg_basebackup, pg_rewind, standby.signal, and primary_conninfo,
+// keeps default_transaction_read_only = on for non-replication clients while logical
+// apply workers stream changes over Pure-PQ TLS 1.3, periodically refreshes sequences,
+// and tracks LogicalLagBytes.
+func (s *Supervisor) maintainLogicalStandby(ctx context.Context, primary lease.WriterLease, primaryArch string) error {
+	if s.logicalRepl == nil {
+		err := fmt.Errorf("%w: primary=%s (%s) local=%s (%s)",
+			ErrLogicalReplicationRequired, primary.Node, primaryArch, s.cfg.NodeID, s.cfg.Arch)
+		s.setLastError(err)
+		return err
+	}
+
+	s.mu.RLock()
+	needConfig := s.role != RoleLogicalStandby || s.followingPrimary != primary.Node || s.followingAddr != primary.Addr
+	lastSeqRefresh := s.lastSeqRefresh
+	s.mu.RUnlock()
+
+	if needConfig {
+		s.logger.Info("cross-architecture primary detected; entering logical standby mode (physical streaming/pg_rewind refused)",
+			"node", s.cfg.NodeID, "local_arch", s.cfg.Arch, "primary", primary.Node, "primary_arch", primaryArch)
+
+		// Guarantee no standby.signal / primary_conninfo exists before starting local PG.
+		if err := s.proc.ClearStandby(ctx); err != nil {
+			s.setLastError(err)
+			return fmt.Errorf("sqlha/lr: clear physical standby markers: %w", err)
+		}
+		if !s.proc.IsRunning() {
+			if err := s.proc.Start(ctx); err != nil {
+				s.setLastError(err)
+				return fmt.Errorf("sqlha/lr: start local logical standby: %w", err)
+			}
+		}
+
+		// Keep client sessions strictly read-only; PG logical replication apply workers
+		// bypass default_transaction_read_only cleanly.
+		if _, err := s.sqlExec.ExecContext(ctx, sqlAlterReadOnlyOn); err != nil {
+			s.setLastError(err)
+			return fmt.Errorf("sqlha/lr: set default_transaction_read_only=on: %w", err)
+		}
+		var reloaded bool
+		if err := s.sqlExec.QueryRowContext(ctx, sqlReloadConf).Scan(&reloaded); err != nil || !reloaded {
+			err = fmt.Errorf("sqlha/lr: reload conf after setting read-only: %v", err)
+			s.setLastError(err)
+			return err
+		}
+
+		dbs, err := s.logicalRepl.EnsureStandbySubscriptions(ctx, primary.Addr, s.cfg.LogicalPublication)
+		if err != nil {
+			s.setLastError(err)
+			return fmt.Errorf("sqlha/lr: ensure subscriptions -> %s (%s): %w", primary.Node, primaryArch, err)
+		}
+
+		s.mu.Lock()
+		s.role = RoleLogicalStandby
+		s.replicationMode = ReplicationModeLogical
+		s.primaryArch = primaryArch
+		s.writeAuthorized = false
+		s.followingPrimary = primary.Node
+		s.followingAddr = primary.Addr
+		s.logicalDatabases = dbs
+		s.lastErr = ""
+		s.mu.Unlock()
+	}
+
+	now := s.now().UTC()
+	if lastSeqRefresh.IsZero() || now.Sub(lastSeqRefresh) >= s.cfg.LogicalSeqRefreshInterval {
+		if err := s.logicalRepl.RefreshSequences(ctx); err != nil {
+			s.logger.Warn("logical standby sequence refresh error",
+				"node", s.cfg.NodeID, "primary", primary.Node, "err", err)
+		} else {
+			s.mu.Lock()
+			s.lastSeqRefresh = now
+			s.mu.Unlock()
+		}
+	}
+
+	if st, err := s.logicalRepl.LogicalLag(ctx); err == nil {
+		s.mu.Lock()
+		s.logicalLagBytes = st.LagBytes
+		s.logicalSubs = st.ActiveSubscriptions
+		if st.ReceivedLSN != "" {
+			s.replayLSN = st.ReceivedLSN
+		}
+		if len(st.Databases) > 0 {
+			s.logicalDatabases = st.Databases
+		}
+		s.mu.Unlock()
+	}
+	return nil
+}
+
 // rejoinDemotedAsStandby stops local Hanzo SQL (`sqld`), runs sql-rewind against the new authoritative
 // Quasar primary, writes standby.signal + primary_conninfo, and restarts as a read-only standby.
+// Strictly refuses cross-architecture physical rewind fail-closed.
 func (s *Supervisor) rejoinDemotedAsStandby(ctx context.Context, primary lease.WriterLease) error {
+	if crossArch, primaryArch := s.isCrossArchPrimary(primary); crossArch {
+		err := fmt.Errorf("%w: refusing pg_rewind from primary %s (%s) onto local %s (%s)",
+			ErrCrossArchPhysicalForbidden, primary.Node, primaryArch, s.cfg.NodeID, s.cfg.Arch)
+		s.setLastError(err)
+		return err
+	}
 	s.logger.Info("rejoining demoted primary via sql-rewind",
 		"node", s.cfg.NodeID, "new_primary", primary.Node, "new_primary_addr", primary.Addr, "epoch", primary.Epoch)
 
@@ -1004,16 +1209,22 @@ func (s *Supervisor) rejoinDemotedAsStandby(ctx context.Context, primary lease.W
 
 	s.mu.Lock()
 	s.role = RoleStandby
+	s.replicationMode = ReplicationModePhysical
+	s.primaryArch = LeaseArch(primary)
 	s.writeAuthorized = false
 	s.followingPrimary = primary.Node
 	s.followingAddr = primary.Addr
+	s.logicalLagBytes = 0
+	s.logicalSubs = 0
 	s.lastErr = ""
 	s.mu.Unlock()
 	return nil
 }
 
 // handleExpiredLease participates in highest-LSN candidate selection and Quasar CAS takeover
-// ONLY when QUASAR_TAKEOVER=1. It strictly acquires the Quasar CAS lease BEFORE calling pg_ctl promote.
+// ONLY when QUASAR_TAKEOVER=1. It strictly acquires the Quasar CAS lease BEFORE promoting
+// either a physical standby (sql-ctl promote) or a cross-architecture logical standby
+// (sync sequences, disable/drop inbound subscriptions, enable writes).
 func (s *Supervisor) handleExpiredLease(ctx context.Context, rec lease.Record, now time.Time) error {
 	if !s.cfg.Takeover {
 		s.logger.Info("writer lease expired; QUASAR_TAKEOVER is disabled, remaining non-primary",
@@ -1021,10 +1232,32 @@ func (s *Supervisor) handleExpiredLease(ctx context.Context, rec lease.Record, n
 		return nil
 	}
 
-	inRecovery, lsn, timeline, err := s.readStandbyState(ctx)
-	if err != nil {
-		s.setLastError(err)
-		return fmt.Errorf("sqlha: read local WAL state before takeover: %w", err)
+	wasLogicalStandby := s.currentRole() == RoleLogicalStandby
+
+	var (
+		inRecovery bool
+		lsn        string
+		timeline   uint32
+		err        error
+	)
+	if wasLogicalStandby {
+		inRecovery = false
+		lsn = "0/0"
+		timeline = 1
+		if s.logicalRepl != nil {
+			if st, lerr := s.logicalRepl.LogicalLag(ctx); lerr == nil && st.ReceivedLSN != "" {
+				lsn = st.ReceivedLSN
+			}
+		}
+		if err := s.sqlExec.QueryRowContext(ctx, sqlControlTimelineID).Scan(&timeline); err != nil || timeline == 0 {
+			timeline = 1
+		}
+	} else {
+		inRecovery, lsn, timeline, err = s.readStandbyState(ctx)
+		if err != nil {
+			s.setLastError(err)
+			return fmt.Errorf("sqlha: read local WAL state before takeover: %w", err)
+		}
 	}
 	if _, err := adapters.ParsePGWALSN(lsn); err != nil {
 		s.setLastError(err)
@@ -1036,13 +1269,36 @@ func (s *Supervisor) handleExpiredLease(ctx context.Context, rec lease.Record, n
 		TimelineID:  timeline,
 		ReplayLSN:   lsn,
 		Healthy:     true,
-		Synchronous: s.cfg.Durability == adapters.FinancialSyncStrict,
-		InRecovery:  inRecovery,
+		Synchronous: s.cfg.Durability == adapters.FinancialSyncStrict && !wasLogicalStandby,
+		// Logical standbys are not in PG physical WAL recovery (pg_is_in_recovery=false)
+		// but are eligible standby candidates for mixed-architecture failover.
+		InRecovery: inRecovery || wasLogicalStandby,
 	}
 
 	candidates := []adapters.StandbyCandidate{selfCand}
 	expectedTimeline := timeline
-	if s.candidates != nil {
+	if archProv, ok := s.candidates.(ArchCandidateProvider); ok {
+		mode := ReplicationModePhysical
+		if wasLogicalStandby {
+			mode = ReplicationModeLogical
+		}
+		archCands, expTL, cerr := archProv.ArchCandidates(ctx, StandbyCandidateInfo{
+			StandbyCandidate: selfCand,
+			Arch:             s.cfg.Arch,
+			ReplicationMode:  mode,
+		})
+		if cerr != nil {
+			s.setLastError(cerr)
+			return fmt.Errorf("sqlha: gather arch-aware promotion candidates: %w", cerr)
+		}
+		candidates = make([]adapters.StandbyCandidate, 0, len(archCands))
+		for _, ac := range archCands {
+			candidates = append(candidates, ac.StandbyCandidate)
+		}
+		if expTL > 0 {
+			expectedTimeline = expTL
+		}
+	} else if s.candidates != nil {
 		cands, expTL, cerr := s.candidates.Candidates(ctx, selfCand)
 		if cerr != nil {
 			s.setLastError(cerr)
@@ -1105,6 +1361,7 @@ func (s *Supervisor) handleExpiredLease(ctx context.Context, rec lease.Record, n
 		TTLSec:    int(s.cfg.LeaseTTL.Seconds()),
 		UpdatedAt: now,
 		ExpiresAt: now.Add(s.cfg.LeaseTTL),
+		Payload:   EncodeLeasePayload(s.cfg.Arch),
 	}
 	ok, latest, err := s.store.CompareAndSwap(ctx, s.cfg.LeaseKey, rec.ModRev, nextLease)
 	if err != nil {
@@ -1122,7 +1379,15 @@ func (s *Supervisor) handleExpiredLease(ctx context.Context, rec lease.Record, n
 	}
 
 	// Quasar CAS succeeded — NOW promote local Hanzo SQL standby.
-	if inRecovery {
+	if wasLogicalStandby {
+		if s.logicalRepl != nil {
+			if err := s.logicalRepl.PromoteLogicalStandby(ctx); err != nil {
+				_ = s.demoteFailClosed(ctx, "logical standby promotion cleanup failed")
+				s.setLastError(err)
+				return fmt.Errorf("sqlha/lr: promote logical standby after lease win: %w", err)
+			}
+		}
+	} else if inRecovery {
 		if err := s.proc.Promote(ctx); err != nil {
 			s.setLastError(err)
 			return fmt.Errorf("sqlha: sql-ctl promote failed after lease win: %w", err)
@@ -1140,6 +1405,8 @@ func (s *Supervisor) handleExpiredLease(ctx context.Context, rec lease.Record, n
 
 	s.mu.Lock()
 	s.role = RolePrimary
+	s.replicationMode = ""
+	s.primaryArch = s.cfg.Arch
 	s.writeAuthorized = true
 	s.activeLease = nextLease
 	s.hasLease = true
@@ -1149,11 +1416,13 @@ func (s *Supervisor) handleExpiredLease(ctx context.Context, rec lease.Record, n
 	s.fencedEpoch = nextLease.Epoch
 	s.followingPrimary = ""
 	s.followingAddr = ""
+	s.logicalLagBytes = 0
+	s.logicalSubs = 0
 	s.lastErr = ""
 	s.mu.Unlock()
 
 	s.logger.Info("standby promoted to Quasar-authoritative primary",
-		"node", s.cfg.NodeID, "epoch", nextLease.Epoch, "replay_lsn", lsn)
+		"node", s.cfg.NodeID, "arch", s.cfg.Arch, "was_logical_standby", wasLogicalStandby, "epoch", nextLease.Epoch, "replay_lsn", lsn)
 	return nil
 }
 
