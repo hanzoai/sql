@@ -503,8 +503,12 @@ main(int argc, char *argv[])
 	{
 		if (cparams.dbname == NULL)
 		{
-			if (getenv("PGDATABASE"))
+			if (getenv("SQL_DB"))
+				cparams.dbname = getenv("SQL_DB");
+			else if (getenv("PGDATABASE"))
 				cparams.dbname = getenv("PGDATABASE");
+			else if (getenv("SQL_USER"))
+				cparams.dbname = getenv("SQL_USER");
 			else if (getenv("PGUSER"))
 				cparams.dbname = getenv("PGUSER");
 			else

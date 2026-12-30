@@ -6,12 +6,15 @@
 # Usage: verify-pq-zap.sh <sql bin dir> [library dir]
 set -eu
 B=$1 L=${2:-}
+CTL="$B/sql-ctl"; [ -x "$CTL" ] || CTL="$B/pg_ctl"
+INITDB="$B/sql-initdb"; [ -x "$INITDB" ] || INITDB="$B/initdb"
+SQLCLI="$B/sql"; [ -x "$SQLCLI" ] || SQLCLI="$B/psql"
 w=$(mktemp -d)
 cd "$w"
 cleanup() {
   status=$?
   [ "$status" = 0 ] || tail -n 25 log 2>/dev/null || :
-  "$B/pg_ctl" -D data -m immediate stop >/dev/null 2>&1 || :
+  "$CTL" -D data -m immediate stop >/dev/null 2>&1 || :
   rm -rf "$w"
 }
 trap cleanup EXIT
@@ -32,7 +35,7 @@ openssl x509 -req -in tls/client.csr -CA tls/ca.crt -CAkey tls/ca.key -CAcreates
 chmod 600 tls/*.key
 
 Z=27551
-"$B/initdb" --no-sync -D data >/dev/null
+"$INITDB" --no-sync -D data >/dev/null
 cat >>data/postgresql.conf <<EOF
 port = 27550
 listen_addresses = ''
@@ -52,9 +55,9 @@ EOF
 # recovery or provisioning. Give the negative case the same valid PKI.
 export HANZO_ZAP_REQUIRE_PQ=true SQL_ZAP_TLS_CERT="$w/tls/server.crt"
 export SQL_ZAP_TLS_KEY="$w/tls/server.key" SQL_ZAP_TLS_CA="$w/tls/ca.crt"
-"$B/pg_ctl" -D data -l log -w start >/dev/null
+"$CTL" -D data -l log -w start >/dev/null
 grep -q 'PQ listener disabled until zap.worker_role is configured' log
-"$B/psql" -Xqw -v ON_ERROR_STOP=1 -h "$w" -p 27550 -d postgres \
+"$SQLCLI" -Xqw -v ON_ERROR_STOP=1 -h "$w" -p 27550 -d postgres \
   -c 'CREATE ROLE zap_test LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS'
 if printf '' | openssl s_client -connect "127.0.0.1:$Z" -tls1_3 -groups MLKEM1024 \
      -CAfile tls/ca.crt -cert tls/client.crt -key tls/client.key \
@@ -62,11 +65,11 @@ if printf '' | openssl s_client -connect "127.0.0.1:$Z" -tls1_3 -groups MLKEM102
   echo "verify-pq-zap: PQ listener accepted traffic without a worker role" >&2
   exit 1
 fi
-"$B/pg_ctl" -D data -m fast -w stop >/dev/null
+"$CTL" -D data -m fast -w stop >/dev/null
 echo "zap.worker_role = 'zap_test'" >>data/postgresql.conf
 
 SQL_ZAP_DISABLE_JSON=true \
-  "$B/pg_ctl" -D data -l log -w start >/dev/null
+  "$CTL" -D data -l log -w start >/dev/null
 
 # Wait until Pure-PQ mTLS 1.3 MLKEM1024 + ML-DSA-65 handshake succeeds.
 ok=0

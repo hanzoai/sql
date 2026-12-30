@@ -32,7 +32,7 @@
 #include "getopt_long.h"
 
 /* version string we expect back from pg_dump */
-#define PGDUMP_VERSIONSTR "pg_dump (PostgreSQL) " PG_VERSION "\n"
+#define PGDUMP_VERSIONSTR "pg_dump (Hanzo SQL) " PG_VERSION "\n"
 
 typedef struct
 {
@@ -222,7 +222,7 @@ main(int argc, char *argv[])
 		}
 		if (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)
 		{
-			puts("pg_dumpall (PostgreSQL) " PG_VERSION);
+			printf("%s (Hanzo SQL) " PG_VERSION "\n", get_progname(argv[0]));
 			exit_nicely(0);
 		}
 	}

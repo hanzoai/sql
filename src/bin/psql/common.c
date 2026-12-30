@@ -2821,9 +2821,14 @@ expand_tilde(char **filename)
 static int
 uri_prefix_length(const char *connstr)
 {
-	/* The connection URI must start with either of the following designators: */
+	/* The connection URI must start with one of the following designators: */
+	static const char sql_uri_designator[] = "sql://";
 	static const char uri_designator[] = "postgresql://";
 	static const char short_uri_designator[] = "postgres://";
+
+	if (strncmp(connstr, sql_uri_designator,
+				sizeof(sql_uri_designator) - 1) == 0)
+		return sizeof(sql_uri_designator) - 1;
 
 	if (strncmp(connstr, uri_designator,
 				sizeof(uri_designator) - 1) == 0)

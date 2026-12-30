@@ -30,17 +30,30 @@ func pickFreePort(t *testing.T) int {
 	return port
 }
 
-func findLocalPG19AndZapFDW(t *testing.T) (pgBinDir, zapLibDir string) {
+func findLocalSQL19AndZapFDW(t *testing.T) (sqlBinDir, zapLibDir string) {
 	t.Helper()
-	pgCfg, err := exec.LookPath("pg_config")
-	if err != nil {
-		t.Skip("pg_config not found; skipping live zap_fdw Pure-PQ mTLS test")
+	if kemOut, kerr := exec.Command("openssl", "list", "-kem-algorithms").Output(); kerr != nil || !strings.Contains(string(kemOut), "MLKEM1024") {
+		t.Skip("host OpenSSL lacks MLKEM1024 (OpenSSL 3.5+ required); skipping live C zap_fdw Pure-PQ test")
 	}
-	out, err := exec.Command(pgCfg, "--bindir").Output()
+	sqlCfg, err := exec.LookPath("sql-config")
 	if err != nil {
-		t.Skipf("pg_config --bindir failed: %v", err)
+		sqlCfg, err = exec.LookPath("pg_config")
 	}
-	pgBinDir = strings.TrimSpace(string(out))
+	if err != nil {
+		t.Skip("sql-config not found; skipping live zap_fdw Pure-PQ mTLS test")
+	}
+	verOut, err := exec.Command(sqlCfg, "--version").Output()
+	if err != nil {
+		t.Skipf("%s --version failed: %v", sqlCfg, err)
+	}
+	if !strings.Contains(string(verOut), " 19.") {
+		t.Skipf("%s is %q (need Hanzo SQL 19.x); skipping live zap_fdw test", sqlCfg, strings.TrimSpace(string(verOut)))
+	}
+	out, err := exec.Command(sqlCfg, "--bindir").Output()
+	if err != nil {
+		t.Skipf("%s --bindir failed: %v", sqlCfg, err)
+	}
+	sqlBinDir = strings.TrimSpace(string(out))
 
 	zapLibDir, err = filepath.Abs(filepath.Join("..", "..", "contrib", "zap_fdw"))
 	if err != nil {
@@ -48,13 +61,19 @@ func findLocalPG19AndZapFDW(t *testing.T) (pgBinDir, zapLibDir string) {
 	}
 	if _, err := os.Stat(filepath.Join(zapLibDir, "zap_fdw.dylib")); err != nil {
 		if _, err2 := os.Stat(filepath.Join(zapLibDir, "zap_fdw.so")); err2 != nil {
-			t.Skip("zap_fdw shared library not built in contrib/zap_fdw; skipping live test")
+			if pkgOut, perr := exec.Command(sqlCfg, "--pkglibdir").Output(); perr == nil {
+				cand := strings.TrimSpace(string(pkgOut))
+				if _, err3 := os.Stat(filepath.Join(cand, "zap_fdw.so")); err3 == nil {
+					return sqlBinDir, cand
+				}
+			}
+			t.Skip("zap_fdw shared library not built in contrib/zap_fdw or pkglibdir; skipping live test")
 		}
 	}
-	return pgBinDir, zapLibDir
+	return sqlBinDir, zapLibDir
 }
 
-// TestZapFDW_PurePQmTLS_BinarySQL_E2E boots a real PostgreSQL 19 instance
+// TestZapFDW_PurePQmTLS_BinarySQL_E2E boots a real Hanzo SQL 19 instance
 // loading our compiled zap_fdw with HANZO_ZAP_REQUIRE_PQ=true and FIPS 204
 // ML-DSA-65 certificates, then proves:
 //  1. Native binary SQL ZAP opcodes (PING, EXEC, QUERY, BEGIN/EXEC/COMMIT,
@@ -66,7 +85,7 @@ func findLocalPG19AndZapFDW(t *testing.T) (pgBinDir, zapLibDir string) {
 //  4. Both worker types use the configured restricted role and database,
 //     and strict mode rejects legacy JSON even with a stale opt-in.
 func TestZapFDW_PurePQmTLS_BinarySQL_E2E(t *testing.T) {
-	pgBinDir, zapLibDir := findLocalPG19AndZapFDW(t)
+	sqlBinDir, zapLibDir := findLocalSQL19AndZapFDW(t)
 	pki := generateMLDSA65PKI(t)
 	ecdsaPKI := generateTestPKI(t)
 	roguePKI := generateMLDSA65PKI(t)
@@ -77,18 +96,26 @@ func TestZapFDW_PurePQmTLS_BinarySQL_E2E(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(workDir) })
 	dataDir := filepath.Join(workDir, "data")
-	pgPort := pickFreePort(t)
+	sqlPort := pickFreePort(t)
 	zapPort := pickFreePort(t)
 	zapAddr := fmt.Sprintf("127.0.0.1:%d", zapPort)
 
-	initCmd := exec.Command(filepath.Join(pgBinDir, "initdb"), "--no-sync", "-D", dataDir, "-U", "postgres")
+	initBin := filepath.Join(sqlBinDir, "sql-initdb")
+	if _, err := os.Stat(initBin); err != nil {
+		initBin = filepath.Join(sqlBinDir, "initdb")
+	}
+	initCmd := exec.Command(initBin, "--no-sync", "-D", dataDir, "-U", "sql")
 	if out, err := initCmd.CombinedOutput(); err != nil {
-		t.Fatalf("initdb failed: %v\n%s", err, string(out))
+		t.Fatalf("sql-initdb failed: %v\n%s", err, string(out))
 	}
 
 	// Bootstrap the test login before any listener can bind. No credentials
 	// or administrative connection are available to the ZAP client.
-	bootstrap := exec.Command(filepath.Join(pgBinDir, "postgres"), "--single", "-D", dataDir, "postgres")
+	sqldBin := filepath.Join(sqlBinDir, "sqld")
+	if _, err := os.Stat(sqldBin); err != nil {
+		sqldBin = filepath.Join(sqlBinDir, "postgres")
+	}
+	bootstrap := exec.Command(sqldBin, "--single", "-D", dataDir, "postgres")
 	bootstrap.Stdin = strings.NewReader("CREATE ROLE zap_test LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;\n" +
 		"CREATE DATABASE zap_test_db OWNER zap_test;\n")
 	if out, err := bootstrap.CombinedOutput(); err != nil || strings.Contains(string(out), "ERROR:") {
@@ -110,7 +137,7 @@ zap.worker_role = 'zap_test'
 zap.allow_legacy_json = on
 zap.workers = 1
 zap.tx_workers = 2
-`, pgPort, workDir, zapLibDir, zapPort)
+`, sqlPort, workDir, zapLibDir, zapPort)
 
 	f, err := os.OpenFile(filepath.Join(dataDir, "postgresql.conf"), os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -122,9 +149,12 @@ zap.tx_workers = 2
 	}
 	_ = f.Close()
 
-	logFile := filepath.Join(workDir, "pg.log")
-	pgCtl := filepath.Join(pgBinDir, "pg_ctl")
-	startCmd := exec.Command(pgCtl, "-D", dataDir, "-l", logFile, "-w", "start")
+	logFile := filepath.Join(workDir, "sql.log")
+	sqlCtl := filepath.Join(sqlBinDir, "sql-ctl")
+	if _, err := os.Stat(sqlCtl); err != nil {
+		sqlCtl = filepath.Join(sqlBinDir, "pg_ctl")
+	}
+	startCmd := exec.Command(sqlCtl, "-D", dataDir, "-l", logFile, "-w", "start")
 	startCmd.Env = append(os.Environ(),
 		"HANZO_ZAP_REQUIRE_PQ=true",
 		"SQL_ZAP_TLS_CERT="+pki.serverCertPath,
@@ -135,13 +165,13 @@ zap.tx_workers = 2
 	)
 	if out, err := startCmd.CombinedOutput(); err != nil {
 		logBytes, _ := os.ReadFile(logFile)
-		t.Fatalf("pg_ctl start failed: %v\n%s\npg.log:\n%s", err, string(out), string(logBytes))
+		t.Fatalf("sql-ctl start failed: %v\n%s\nsql.log:\n%s", err, string(out), string(logBytes))
 	}
 	t.Cleanup(func() {
-		_ = exec.Command(pgCtl, "-D", dataDir, "-m", "immediate", "stop").Run()
+		_ = exec.Command(sqlCtl, "-D", dataDir, "-m", "immediate", "stop").Run()
 		if t.Failed() {
 			if logBytes, err := os.ReadFile(logFile); err == nil {
-				t.Logf("pg.log:\n%s", string(logBytes))
+				t.Logf("sql.log:\n%s", string(logBytes))
 			}
 		}
 	})
@@ -176,8 +206,8 @@ zap.tx_workers = 2
 	if err != nil {
 		t.Fatalf("zap_fdw never answered Pure-PQ PING: %v", lastErr)
 	}
-	if !strings.Contains(version, "PostgreSQL 19") {
-		t.Fatalf("PING version = %q, want PostgreSQL 19", version)
+	if !strings.Contains(version, "Hanzo SQL 19") {
+		t.Fatalf("PING version = %q, want Hanzo SQL 19", version)
 	}
 	if inRec {
 		t.Fatalf("PING reported inRecovery=true on primary")

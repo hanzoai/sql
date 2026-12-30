@@ -30,13 +30,14 @@ import (
 )
 
 const (
-	defaultSQLData        = "/var/lib/postgresql/data/pgdata"
+	defaultSQLData        = "/var/lib/hanzo-sql/data"
 	defaultSQLConfigFile  = "/etc/hanzo-sql/sql.conf"
-	defaultSQLSocketDir   = "/var/run/postgresql"
+	defaultSQLSocketDir   = "/run/hanzo-sql"
 	defaultSQLPort        = 5432
 	defaultSQLDB          = "postgres"
 	defaultHAEndpoints    = "127.0.0.1:9182"
-	defaultHAService      = "pg"
+	defaultHALeaseKey     = "/hanzo/ha/sql/writer"
+	defaultHAService      = "sql"
 	defaultHALeaseTTL     = 30 * time.Second
 	defaultHARenewEvery   = 5 * time.Second
 	defaultHAHealthAddr   = ":8008"
@@ -60,6 +61,13 @@ func sqlDataPlane() adapters.DataPlaneSpec {
 	return spec
 }
 
+func canonicalSQLLeaseKey(spec adapters.DataPlaneSpec) string {
+	if spec.LeaseKey != "" && spec.LeaseKey != "/hanzo/ha/pg/writer" {
+		return spec.LeaseKey
+	}
+	return defaultHALeaseKey
+}
+
 var (
 	// ErrPatroniRejected is returned whenever any PATRONI_* environment variable is present.
 	ErrPatroniRejected = errors.New("sqlha: PATRONI_* environment variables are forbidden; Hanzo SQL uses native hanzoai/ha Quasar consensus (SQL_* and QUASAR_*)")
@@ -67,7 +75,7 @@ var (
 	ErrInvalidConfig = errors.New("sqlha: invalid configuration")
 )
 
-// Role represents the current HA role of the supervised local PostgreSQL instance.
+// Role represents the current HA role of the supervised local Hanzo SQL instance.
 type Role string
 
 const (
@@ -152,7 +160,7 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		ReplicationUser:      get("SQL_REPLICATION_USER"),
 		ReplicationPassword:  get("SQL_REPLICATION_PASSWORD"),
 		HAEndpoints:          splitCSV(defaultIfEmpty(get("QUASAR_ENDPOINTS"), defaultHAEndpoints)),
-		LeaseKey:             defaultIfEmpty(get("QUASAR_LEASE_KEY"), sqlPlane.LeaseKey),
+		LeaseKey:             defaultIfEmpty(get("QUASAR_LEASE_KEY"), defaultIfEmpty(get("HANZO_HA_LEASE_KEY"), canonicalSQLLeaseKey(sqlPlane))),
 		Domain:               sqlPlane.Domain,
 		ServiceName:          defaultIfEmpty(get("QUASAR_SERVICE"), defaultHAService),
 		LeaseTTL:             defaultHALeaseTTL,
@@ -447,13 +455,13 @@ func parseMLDSACAPEM(pemBytes []byte) (allMLDSA bool, count int, err error) {
 	return allMLDSA, count, nil
 }
 
-// FencedAppName returns the PostgreSQL application_name stamped on supervisor admin connections
+// FencedAppName returns the Hanzo SQL application_name stamped on supervisor admin connections
 // so TerminateStaleWritersSQL preserves this supervisor while killing stale writer sessions.
 func (c Config) FencedAppName() string {
 	return fencedAppNamePrefix + c.NodeID
 }
 
-// ProcessController abstracts local PostgreSQL process, replication config, promote, and pg_rewind operations.
+// ProcessController abstracts local Hanzo SQL (`sqld`) process, replication config, promote, and sql-rewind operations.
 type ProcessController interface {
 	Start(ctx context.Context) error
 	Stop(ctx context.Context) error
@@ -488,8 +496,8 @@ type SupervisorStatus struct {
 	LastError        string                  `json:"last_error,omitempty"`
 }
 
-// Supervisor manages a local PostgreSQL (`sqld`) instance using Hanzo HA Quasar consensus leases,
-// monotonic `hanzo_ha_fence` epochs, fail-closed demotion, highest-LSN standby promotion, and pg_rewind rejoin.
+// Supervisor manages a local Hanzo SQL (`sqld`) instance using Hanzo HA Quasar consensus leases,
+// monotonic `hanzo_ha_fence` epochs, fail-closed demotion, highest-LSN standby promotion, and sql-rewind rejoin.
 type Supervisor struct {
 	cfg        Config
 	store      lease.Store
@@ -523,7 +531,7 @@ type SupervisorOptions struct {
 	Logger     *slog.Logger
 }
 
-// NewSupervisor constructs a validated Quasar HA PostgreSQL supervisor.
+// NewSupervisor constructs a validated Quasar HA Hanzo SQL supervisor.
 func NewSupervisor(
 	cfg Config,
 	store lease.Store,
@@ -786,7 +794,7 @@ func (s *Supervisor) maintainPrimary(ctx context.Context, rec lease.Record, now 
 		}
 	}
 
-	// Ensure local PostgreSQL is writable and hanzo_ha_fence matches wl.Epoch.
+	// Ensure local Hanzo SQL (`sqld`) is writable and hanzo_ha_fence matches wl.Epoch.
 	if err := s.ensurePrimaryFenced(ctx, wl); err != nil {
 		_ = s.demoteFailClosed(ctx, "fence assertion failed")
 		s.setLastError(err)
@@ -955,10 +963,10 @@ func (s *Supervisor) maintainStandby(ctx context.Context, primary lease.WriterLe
 	return nil
 }
 
-// rejoinDemotedAsStandby stops local PostgreSQL, runs pg_rewind against the new authoritative
+// rejoinDemotedAsStandby stops local Hanzo SQL (`sqld`), runs sql-rewind against the new authoritative
 // Quasar primary, writes standby.signal + primary_conninfo, and restarts as a read-only standby.
 func (s *Supervisor) rejoinDemotedAsStandby(ctx context.Context, primary lease.WriterLease) error {
-	s.logger.Info("rejoining demoted primary via pg_rewind",
+	s.logger.Info("rejoining demoted primary via sql-rewind",
 		"node", s.cfg.NodeID, "new_primary", primary.Node, "new_primary_addr", primary.Addr, "epoch", primary.Epoch)
 
 	if s.proc.IsRunning() {
@@ -971,7 +979,7 @@ func (s *Supervisor) rejoinDemotedAsStandby(ctx context.Context, primary lease.W
 	sourceConnInfo := s.buildRewindSourceConnInfo(primary.Addr)
 	if err := s.proc.Rewind(ctx, sourceConnInfo); err != nil {
 		s.setLastError(err)
-		return fmt.Errorf("sqlha: pg_rewind against %s: %w", primary.Node, err)
+		return fmt.Errorf("sqlha: sql-rewind against %s: %w", primary.Node, err)
 	}
 
 	replConnInfo := s.buildReplicationConnInfo(primary.Addr)
@@ -1079,7 +1087,7 @@ func (s *Supervisor) handleExpiredLease(ctx context.Context, rec lease.Record, n
 		return err
 	}
 
-	// CRITICAL SAFETY INVARIANT: Win Quasar CAS lease BEFORE promoting PostgreSQL!
+	// CRITICAL SAFETY INVARIANT: Win Quasar CAS lease BEFORE promoting Hanzo SQL!
 	nextLease := lease.WriterLease{
 		Key:       s.cfg.LeaseKey,
 		Node:      s.cfg.NodeID,
@@ -1104,11 +1112,11 @@ func (s *Supervisor) handleExpiredLease(ctx context.Context, rec lease.Record, n
 		return fmt.Errorf("%w: another standby won Quasar CAS takeover", lease.ErrStaleEpoch)
 	}
 
-	// Quasar CAS succeeded — NOW promote local PostgreSQL standby.
+	// Quasar CAS succeeded — NOW promote local Hanzo SQL standby.
 	if inRecovery {
 		if err := s.proc.Promote(ctx); err != nil {
 			s.setLastError(err)
-			return fmt.Errorf("sqlha: pg_ctl promote failed after lease win: %w", err)
+			return fmt.Errorf("sqlha: sql-ctl promote failed after lease win: %w", err)
 		}
 	}
 	if err := s.proc.ClearStandby(ctx); err != nil {

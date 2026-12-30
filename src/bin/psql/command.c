@@ -4476,12 +4476,12 @@ connection_warnings(bool in_startup)
 				server_version = sverbuf;
 			}
 
-			printf(_("%s (%s, server %s)\n"),
-				   pset.progname, PG_VERSION, server_version);
+			printf(_("sql (Hanzo SQL) %s (server %s)\n"),
+				   PG_VERSION, server_version);
 		}
-		/* For version match, only print psql banner on startup. */
+		/* For version match, only print sql banner on startup. */
 		else if (in_startup)
-			printf("%s (%s)\n", pset.progname, PG_VERSION);
+			printf("sql (Hanzo SQL) %s\n", PG_VERSION);
 
 		/*
 		 * Warn if server's major version is newer than ours, or if server
@@ -4490,7 +4490,7 @@ connection_warnings(bool in_startup)
 		if (pset.sversion / 100 > client_ver / 100 ||
 			pset.sversion < 90200)
 			printf(_("WARNING: %s major version %s, server major version %s.\n"
-					 "         Some psql features might not work.\n"),
+					 "         Some sql features might not work.\n"),
 				   pset.progname,
 				   formatPGVersionNumber(client_ver, false,
 										 cverbuf, sizeof(cverbuf)),

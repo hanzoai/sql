@@ -234,8 +234,12 @@ main(int argc, char *argv[])
 	{
 		if (dbname == NULL)
 		{
-			if (getenv("PGDATABASE"))
+			if (getenv("SQL_DB"))
+				dbname = getenv("SQL_DB");
+			else if (getenv("PGDATABASE"))
 				dbname = getenv("PGDATABASE");
+			else if (getenv("SQL_USER"))
+				dbname = getenv("SQL_USER");
 			else if (getenv("PGUSER"))
 				dbname = getenv("PGUSER");
 			else

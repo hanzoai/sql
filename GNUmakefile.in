@@ -1,5 +1,5 @@
 #
-# PostgreSQL top level makefile
+# Hanzo SQL top level makefile
 #
 # GNUmakefile.in
 #
@@ -38,6 +38,58 @@ $(call recurse,install-world-bin,src config contrib,install)
 
 # build src/ before contrib/
 install-world-bin-contrib-recurse: install-world-bin-src-recurse
+
+HANZO_SQL_CLI_LINKS = \
+	postgres:sqld \
+	psql:sql \
+	pg_ctl:sql-ctl \
+	initdb:sql-initdb \
+	pg_rewind:sql-rewind \
+	pg_dump:sql-dump \
+	pg_dumpall:sql-dumpall \
+	pg_restore:sql-restore \
+	pg_basebackup:sql-basebackup \
+	pg_config:sql-config \
+	pg_controldata:sql-controldata \
+	pg_checksums:sql-checksums \
+	pg_resetwal:sql-resetwal \
+	pg_waldump:sql-waldump \
+	pg_walsummary:sql-walsummary \
+	pg_verifybackup:sql-verifybackup \
+	pg_combinebackup:sql-combinebackup \
+	pg_amcheck:sql-amcheck \
+	pg_archivecleanup:sql-archivecleanup \
+	pg_upgrade:sql-upgrade \
+	pgbench:sql-bench \
+	pg_isready:sql-isready \
+	pg_recvlogical:sql-recvlogical \
+	pg_receivewal:sql-receivewal \
+	pg_createsubscriber:sql-createsubscriber \
+	createdb:sql-createdb \
+	dropdb:sql-dropdb \
+	createuser:sql-createuser \
+	dropuser:sql-dropuser \
+	vacuumdb:sql-vacuumdb \
+	reindexdb:sql-reindexdb \
+	clusterdb:sql-clusterdb
+
+define install_hanzo_cli_links
+	@for pair in $(HANZO_SQL_CLI_LINKS); do \
+		src=$${pair%%:*}; dst=$${pair#*:}; \
+		if [ -x '$(DESTDIR)$(bindir)'/"$$src$(X)" ]; then \
+			ln -sfn "$$src$(X)" '$(DESTDIR)$(bindir)'/"$$dst$(X)"; \
+		fi; \
+	done
+endef
+
+install: install-src-recurse install-config-recurse
+	$(install_hanzo_cli_links)
+
+install-world: install-world-src-recurse install-world-contrib-recurse
+	$(install_hanzo_cli_links)
+
+install-world-bin: install-world-bin-src-recurse install-world-bin-contrib-recurse
+	$(install_hanzo_cli_links)
 
 $(call recurse,installdirs uninstall init-po update-po,doc src config)
 
@@ -84,7 +136,7 @@ update-unicode: | submake-generated-headers submake-libpgport
 
 ##########################################################################
 
-distdir	= postgresql-$(VERSION)
+distdir	= hanzo-sql-$(VERSION)
 dummy	= =install=
 
 # git revision to be packaged

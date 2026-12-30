@@ -160,7 +160,7 @@ main(int argc, char *argv[])
 		}
 		if (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)
 		{
-			puts("pg_resetwal (PostgreSQL) " PG_VERSION);
+			printf("%s (Hanzo SQL) " PG_VERSION "\n", get_progname(argv[0]));
 			exit(0);
 		}
 	}

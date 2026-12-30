@@ -5,18 +5,21 @@
 # Run as an unprivileged user with zap_fdw installed:  verify-fence.sh <sql bin dir> [library dir]
 set -eu
 B=$1 L=${2:-}
+CTL="$B/sql-ctl"; [ -x "$CTL" ] || CTL="$B/pg_ctl"
+INITDB="$B/sql-initdb"; [ -x "$INITDB" ] || INITDB="$B/initdb"
+SQLCLI="$B/sql"; [ -x "$SQLCLI" ] || SQLCLI="$B/psql"
 w=$(mktemp -d)
 cd "$w"
 cleanup() {
   status=$?
   [ "$status" = 0 ] || tail -n 15 log 2>/dev/null
-  "$B/pg_ctl" -D data -m immediate stop >/dev/null 2>&1 || :
+  "$CTL" -D data -m immediate stop >/dev/null 2>&1 || :
   rm -rf "$w"
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 Z=27541
-"$B/initdb" --no-sync -D data >/dev/null
+"$INITDB" --no-sync -D data >/dev/null
 cat >>data/postgresql.conf <<EOF
 port = 27540
 listen_addresses = ''
@@ -32,20 +35,20 @@ zap.workers = 1
 zap.tx_workers = 1
 EOF
 [ -z "$L" ] || echo "dynamic_library_path = '$L:\$libdir'" >>data/postgresql.conf
-"$B/pg_ctl" -D data -l log -w start >/dev/null
-sql() { "$B/psql" -X -v ON_ERROR_STOP=1 -h "$w" -p 27540 -d postgres -Atq "$@"; }
+"$CTL" -D data -l log -w start >/dev/null
+sql() { "$SQLCLI" -X -v ON_ERROR_STOP=1 -h "$w" -p 27540 -d postgres -Atq "$@"; }
 sql -c 'CREATE TABLE t (i int)'
 
 # what hanzod's fence sets (daemon/src/ha/hooks/pg.rs)
 cat >fence.sh <<EOF
-"$B/psql" -X -h "$w" -p 27540 -d postgres -Atq \
+"$SQLCLI" -X -h "$w" -p 27540 -d postgres -Atq \
   -c "ALTER SYSTEM SET default_transaction_read_only = 'on'" \
   -c "ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 (hanzo_fenced)'" \
   -c "SELECT pg_reload_conf()" >/dev/null
 sh until.sh "SELECT current_setting('synchronous_standby_names') = 'FIRST 1 (hanzo_fenced)'"
 EOF
 cat >lift.sh <<EOF
-"$B/psql" -X -h "$w" -p 27540 -d postgres -Atq \
+"$SQLCLI" -X -h "$w" -p 27540 -d postgres -Atq \
   -c "ALTER SYSTEM RESET default_transaction_read_only" \
   -c "ALTER SYSTEM RESET synchronous_standby_names" \
   -c "SELECT pg_reload_conf()" >/dev/null
@@ -54,7 +57,7 @@ EOF
 # A new session sees a setting only after the workers were signalled.
 cat >until.sh <<EOF
 for i in \$(seq 1 600); do
-  [ "\$("$B/psql" -X -h "$w" -p 27540 -d postgres -Atqc "\$1")" = t ] && exit 0
+  [ "\$("$SQLCLI" -X -h "$w" -p 27540 -d postgres -Atqc "\$1")" = t ] && exit 0
   sleep 0.1
 done
 echo "verify-fence: timed out: \$1" >&2
@@ -115,7 +118,7 @@ case $out in 200*) check "a fenced server acknowledged a commit: $out" ;; esac
 
 # read-only alone, as cmd/sqlha demotes, landing inside an open transaction
 cat >ro.sh <<EOF
-"$B/psql" -X -h "$w" -p 27540 -d postgres -Atq \
+"$SQLCLI" -X -h "$w" -p 27540 -d postgres -Atq \
   -c "ALTER SYSTEM SET default_transaction_read_only = 'on'" -c "SELECT pg_reload_conf()" >/dev/null
 sh until.sh "SELECT current_setting('default_transaction_read_only') = 'on'"
 EOF

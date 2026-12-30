@@ -1,20 +1,20 @@
 services:
   sql:
-    image: ghcr.io/hanzoai/sql:19.0.4
+    image: ghcr.io/hanzoai/sql:19.0.5
     container_name: hanzo-sql
     ports:
       - "5432:5432"
       - "9651:9651"
     volumes:
-      - sql-data:/var/lib/postgresql/data
+      - sql-data:/var/lib/hanzo-sql/data
       - ./init.sql:/docker-entrypoint-initdb.d/99-hanzo-init.sql:ro
     environment:
       SQL_DB: ${SQL_DB:-hanzo}
       SQL_USER: ${SQL_USER:-hanzo}
       SQL_PASSWORD: ${SQL_PASSWORD:-hanzo_dev}
-      SQL_DATA: /var/lib/postgresql/data/pgdata
+      SQL_DATA: /var/lib/hanzo-sql/data/sqldata
     healthcheck:
-      test: ["CMD-SHELL", "hanzo-sql-ready -U ${SQL_USER:-hanzo} -d ${SQL_DB:-hanzo}"]
+      test: ["CMD-SHELL", "sql-isready -U ${SQL_USER:-hanzo} -d ${SQL_DB:-hanzo}"]
       interval: 10s
       timeout: 5s
       retries: 5

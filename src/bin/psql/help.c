@@ -57,9 +57,9 @@ usage(unsigned short int pager)
 	 */
 	initPQExpBuffer(&buf);
 
-	HELP0("psql is the PostgreSQL interactive terminal.\n\n");
+	HELP0("sql is the Hanzo SQL interactive terminal.\n\n");
 	HELP0("Usage:\n");
-	HELP0("  psql [OPTION]... [DBNAME [USERNAME]]\n\n");
+	HELP0("  sql [OPTION]... [DBNAME [USERNAME]]\n\n");
 
 	HELP0("General options:\n");
 	HELP0("  -c, --command=COMMAND    run only single command (SQL or internal) and exit\n");
@@ -67,10 +67,10 @@ usage(unsigned short int pager)
 	HELP0("  -f, --file=FILENAME      execute commands from file, then exit\n");
 	HELP0("  -l, --list               list available databases, then exit\n");
 	HELP0("  -v, --set=, --variable=NAME=VALUE\n"
-		  "                           set psql variable NAME to VALUE\n"
+		  "                           set sql variable NAME to VALUE\n"
 		  "                           (e.g., -v ON_ERROR_STOP=1)\n");
 	HELP0("  -V, --version            output version information, then exit\n");
-	HELP0("  -X, --no-psqlrc          do not read startup file (~/.psqlrc)\n");
+	HELP0("  -X, --no-psqlrc          do not read startup file (~/.sqlrc)\n");
 	HELP0("  -1 (\"one\"), --single-transaction\n"
 		  "                           execute as a single transaction (if non-interactive)\n");
 	HELP0("  -?, --help[=options]     show this help, then exit\n");
@@ -115,8 +115,7 @@ usage(unsigned short int pager)
 	HELP0("  -W, --password           force password prompt (should happen automatically)\n");
 
 	HELP0("\nFor more information, type \"\\?\" (for internal commands) or \"\\help\" (for SQL\n"
-		  "commands) from within psql, or consult the psql section in the PostgreSQL\n"
-		  "documentation.\n\n");
+		  "commands) from within sql, or consult the Hanzo SQL documentation.\n\n");
 	HELPN("Report bugs to <%s>.\n", PACKAGE_BUGREPORT);
 	HELPN("%s home page: <%s>\n", PACKAGE_NAME, PACKAGE_URL);
 

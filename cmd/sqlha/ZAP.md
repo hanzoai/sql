@@ -1,13 +1,13 @@
 # Native SQL over ZAP
 
-Each listener serves one PostgreSQL login and one database. Use a separate
+Each listener serves one Hanzo SQL login and one database. Use a separate
 endpoint for each required identity. The driver checks both names on a fresh
 connection before returning it to the pool. Preserve the native authorization
 and write fence on every member.
 
 ## Prepare a member
 
-1. Provision a dedicated PostgreSQL LOGIN role and grant only the application
+1. Provision a dedicated Hanzo SQL LOGIN role and grant only the application
    privileges it needs. The role cannot have SUPERUSER, CREATEROLE, CREATEDB,
    REPLICATION or BYPASSRLS. Review its memberships as well. Configure
    `zap.worker_role` and `zap.database` with the same values the client expects.
@@ -36,10 +36,10 @@ and write fence on every member.
 ## Verify and roll out
 
 Build the extension and proxy together. Run the Go race suite under
-`cmd/sqlha` and the PostgreSQL 19 tests in `contrib/zap_fdw/verify-pq-zap.sh`
+`cmd/sqlha` and the Hanzo SQL 19 tests in `contrib/zap_fdw/verify-pq-zap.sh`
 and `verify-fence.sh` as an unprivileged user. Run
 `TestZapFDW_PurePQmTLS_BinarySQL_E2E` with the installed extension and
-`pg_config` in PATH. A skipped integration test is incomplete.
+`sql-config` in PATH. A skipped integration test is incomplete.
 
 Before routing traffic to a canary, verify the proxy handshake, a typed
 query, the expected role and database, failed wrong-identity checks and a

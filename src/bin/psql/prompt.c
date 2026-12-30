@@ -113,6 +113,8 @@ get_prompt(promptStatus_t status, ConditionalStack cstack)
 				case '/':
 					if (pset.db)
 						strlcpy(buf, PQdb(pset.db), sizeof(buf));
+					else
+						strlcpy(buf, "sql", sizeof(buf));
 					break;
 				case '~':
 					if (pset.db)
@@ -120,11 +122,14 @@ get_prompt(promptStatus_t status, ConditionalStack cstack)
 						const char *var;
 
 						if (strcmp(PQdb(pset.db), PQuser(pset.db)) == 0 ||
+							((var = getenv("SQL_DB")) && strcmp(var, PQdb(pset.db)) == 0) ||
 							((var = getenv("PGDATABASE")) && strcmp(var, PQdb(pset.db)) == 0))
 							strlcpy(buf, "~", sizeof(buf));
 						else
 							strlcpy(buf, PQdb(pset.db), sizeof(buf));
 					}
+					else
+						strlcpy(buf, "sql", sizeof(buf));
 					break;
 
 					/* Whitespace of the same width as the last PROMPT1 */

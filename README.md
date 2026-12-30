@@ -1,41 +1,30 @@
-PostgreSQL Database Management System
-=====================================
+Hanzo SQL (`sql` / `sqld`)
+==========================
 
 [![Open in Hanzo](https://hanzo.app/badges/open-in-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/sql&ref=main&action=open) [![Edit with Hanzo](https://hanzo.app/badges/edit-with-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/sql&ref=main&action=edit) [![Deploy with Hanzo](https://hanzo.app/badges/deploy-with-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/sql&ref=main&action=deploy)
 
-This directory contains the source code distribution of the PostgreSQL
-database management system.
+Hanzo SQL 19.0 (`sqld`, `sql`, `sql-*`) is Hanzo AI's high-performance relational,
+vector, and spatial SQL engine with native OpenSSL 3.5+ Pure-PQ TLS 1.3
+(`MLKEM1024` + FIPS 204 `ML-DSA-65`), native binary ZAP (`:9651`), and native
+Quasar HA consensus (`hanzo-sql-ha`).
 
-PostgreSQL is an advanced object-relational database management system
-that supports an extended subset of the SQL standard, including
-transactions, foreign keys, subqueries, triggers, user-defined types
-and functions.  This distribution also contains C language bindings.
-
-Copyright and license information can be found in the file COPYRIGHT.
-
-General documentation about this version of PostgreSQL can be found at
-<https://www.postgresql.org/docs/devel/>.  In particular, information
-about building PostgreSQL from the source code can be found at
-<https://www.postgresql.org/docs/devel/installation.html>.
-
-The latest version of this software, and related software, may be
-obtained at <https://www.postgresql.org/download/>.  For more information
-look at our web site located at <https://www.postgresql.org/>.
+Copyright and license information can be found in `COPYRIGHT` and `LICENSE`.
 
 ## Source-Built Container Image (`ghcr.io/hanzoai/sql`)
 
-`ghcr.io/hanzoai/sql` compiles `sqld` (`/usr/local/bin/sqld -> /usr/lib/hanzo-sql/bin/postgres`) **100% from this repository's PostgreSQL 19 C source fork** (`src/`, `contrib/`) on `debian:bookworm-slim` — with **zero upstream `FROM postgres:*` Docker Hub images** and **zero `postgresql-*` apt packages**:
+`ghcr.io/hanzoai/sql` compiles `sqld`, `sql`, and the full `sql-*` CLI suite
+100% from this repository's C source tree (`src/`, `contrib/`) on Ubuntu 26.04 LTS —
+with **zero upstream `FROM postgres:*` images** and **zero upstream database apt packages**:
 
-- **Core server + built-in contrib**: compiled via `./configure --prefix=/usr/lib/hanzo-sql --with-icu --with-openssl --with-lz4 --with-zstd --with-libxml --with-libxslt --with-uuid=e2fs --with-libcurl --with-extra-version=" (Hanzo SQL)"` (`make world-bin && make install-world-bin`).
-- **Extensions built from source against `/usr/lib/hanzo-sql/bin/pg_config`**: `contrib/zap_fdw` (ZAP binary protocol on `:9651`), `contrib/hanzo_iam` (RS256 OAuth validator), PostGIS `3.6.4`, `pgvector` `v0.8.7`, `pg_cron` `v1.6.8`, and `pg_documentdb` `v1.2-0` (`core`, `api`, `extended_rum`).
-- **Self-contained entrypoint (`entrypoint.sh`)**: enforces canonical `SQL_*` environment variables (`SQL_USER`, `SQL_DB`, `SQL_PASSWORD`, `SQL_DATA`, `SQL_HOST_AUTH_METHOD`, `SQL_INITDB_ARGS`, zero `POSTGRES_*` fallback), handles fresh cluster `initdb`, runs `/docker-entrypoint-initdb.d/*`, drops privileges to UID 999 (`postgres`) for seamless PV compatibility, and delegates `sqlha` directly to `/usr/local/bin/sqlha`.
+- **Core server + CLI + built-in contrib**: compiled from `AC_INIT([Hanzo SQL], [19.0], [security@hanzo.ai], [hanzo-sql], [https://hanzo.ai/sql])` into `/usr/lib/hanzo-sql` and linked into `/usr/local/bin` (`sqld`, `sql`, `sql-ctl`, `sql-initdb`, `sql-rewind`, `sql-dump`, `sql-dumpall`, `sql-restore`, `sql-basebackup`, `sql-config`, `sql-isready`, etc.), while preserving C wire/extension ABI compatibility (`server_version = 19.0`, `server_version_num = 190000`, `libpq.so.5`, `postgres.h`).
+- **Canonical `SQL_*` client & server environment**: `libpq` resolves `SQL_HOST`, `SQL_HOSTADDR`, `SQL_PORT`, `SQL_DB`, `SQL_USER`, `SQL_PASSWORD`, `SQL_PASSFILE`, `SQL_SSLMODE`, `SQL_SSLROOTCERT`, `SQL_SSLCERT`, `SQL_SSLKEY`, `SQL_APPNAME`, and `sql://` URIs natively.
+- **Extensions built from source against `/usr/lib/hanzo-sql/bin/sql-config`**: `contrib/zap_fdw` (Pure-PQ mTLS 1.3 binary ZAP on `:9651`), `contrib/hanzo_iam` (OAuth validator for Hanzo IAM), PostGIS `3.7.1`, `pgvector` `v1.0.0`, and `pg_cron` `v1.6.8`.
+- **Self-contained entrypoint (`entrypoint.sh`)**: enforces canonical `SQL_*` environment variables, initializes `/var/lib/hanzo-sql/data` (with seamless compatibility mount handling for `/var/lib/postgresql/data` and `/run/hanzo-sql` <-> `/var/run/postgresql`), runs `/docker-entrypoint-initdb.d/*`, drops privileges to UID 999 (`sql`), and delegates `sqlha` to `/usr/local/bin/sqlha`.
 
-## Hanzo HA & Quasar Consensus architecture
+## Hanzo HA & Quasar Consensus Architecture
 
-Hanzo SQL ships 100% native Hanzo HA powered by [`hanzoai/ha`](https://github.com/hanzoai/ha) and Lux Quasar post-quantum consensus (`hanzod` on `127.0.0.1:2379`), with **zero Patroni or Raft**:
+Hanzo SQL ships native Hanzo HA powered by [`hanzoai/ha`](https://github.com/hanzoai/ha) and Lux Quasar post-quantum consensus (`hanzod` Pure-PQ binary ZAP on `127.0.0.1:9182`), with **zero Patroni or Raft**:
 
-- **`hanzo-sql-ha` supervisor (`cmd/sqlha/`, invoked via `sqlha`)**: manages local PostgreSQL (`sqld`), coordinates single-writer ownership and monotonic fencing epochs via `hanzo.ai/ha` (`kine` + `lease` + `adapters`), and enforces fail-closed demotion (`ALTER SYSTEM SET default_transaction_read_only = on`, `SELECT pg_reload_conf()`, and stale non-superuser backend termination) on quorum loss or lease loss.
-- **Mutation-boundary epoch fencing (`docker-entrypoint-initdb.d/02-hanzo-ha-fence.sql`)**: creates `hanzo_ha_fence` (`adapters.FenceSchemaDDL`) and `hanzo_ha_assert_writer_epoch(p_service TEXT, p_expected_epoch BIGINT) RETURNS BOOLEAN` so write transactions serialize against and assert the authoritative Quasar writer epoch.
-- **Fenced standby promotion & `pg_rewind` rejoin**: standbys stream physical WAL (`wal_log_hints = on`, `hot_standby = on`, `synchronous_commit = on`), select the highest-LSN candidate deterministically via `adapters.SelectPromotionCandidate`, and MUST win Quasar CAS lease acquisition BEFORE executing `pg_ctl promote`. Demoted primaries run `pg_rewind` against the new Quasar lease holder before rejoining as standbys.
-- **Canonical configuration only**: `sqlha` and `hanzo-sql-ha` accept only `SQL_*` and `HANZO_HA_*` environment variables and explicitly reject any `PATRONI_*` variable.
-- **Placement & routing**: Rendezvous hashing in `hanzoai/ha` proposes advisory placement preferences only; Hanzo Ingress (`hanzoai/ingress`) pins client traffic to the active Quasar writer. See [HIP-0125](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0125-consensus-plugin-placement-platform.md).
+- **`hanzo-sql-ha` supervisor (`cmd/sqlha/`, invoked via `sqlha`)**: supervises local `sqld`, coordinates single-writer ownership under `/hanzo/ha/sql/writer` (honoring `QUASAR_LEASE_KEY` / `HANZO_HA_LEASE_KEY` overrides) and monotonic fencing epochs, and enforces fail-closed demotion (`ALTER SYSTEM SET default_transaction_read_only = on`, `SELECT pg_reload_conf()`, and stale writer backend termination) on quorum or lease loss.
+- **Mutation-boundary epoch fencing (`docker-entrypoint-initdb.d/02-hanzo-ha-fence.sql`)**: creates `hanzo_ha_fence` and `hanzo_ha_assert_writer_epoch(p_service TEXT, p_expected_epoch BIGINT) RETURNS BOOLEAN`.
+- **Fenced standby promotion & `sql-rewind` rejoin**: standbys stream physical WAL, select the highest-LSN candidate deterministically, and win Quasar CAS lease acquisition BEFORE executing `sql-ctl promote`. Demoted primaries run `sql-rewind` against the authoritative Quasar lease holder before rejoining as standbys.

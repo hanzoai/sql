@@ -44,7 +44,7 @@ func TestZeroConfigDefaultPQTLSDir(t *testing.T) {
 	env := map[string]string{
 		"SQL_NODE_ID":          "sql-0",
 		"SQL_ADVERTISE_ADDR":   "127.0.0.1:5432",
-		"SQL_USER":             "postgres",
+		"SQL_USER":             "sql",
 		"SQL_REPLICATION_USER": "replicator",
 		"ZAP_LISTEN":           "127.0.0.1:9651",
 		"PQ_TLS_DIR":           dir,

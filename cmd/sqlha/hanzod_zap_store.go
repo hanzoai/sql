@@ -49,7 +49,7 @@ const (
 	zapReqFlagResp       uint32 = 2
 	zapMaxFrameSize             = 4 * 1024 * 1024
 
-	defaultZAPService       = "pg"
+	defaultZAPService       = "sql"
 	defaultZAPRPCTimeout    = 3 * time.Second
 	defaultZAPPort          = "9182"
 	defaultPQTLSServerName  = "hanzo-pq-zap.internal"

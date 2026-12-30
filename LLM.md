@@ -1,30 +1,43 @@
-# postgres
+# Hanzo SQL (`sql` / `sqld`)
 
-PostgreSQL Database Management System
-=====================================
+Hanzo SQL 19.0 Relational Database Engine
+=========================================
 
-This directory contains the source code distribution of the PostgreSQL
-database management system.
+This repository contains the C source fork of Hanzo SQL 19.0 (`sqld`, `sql`,
+`sql-*`, `contrib/zap_fdw`, `contrib/hanzo_iam`) and its native Pure-PQ Quasar
+HA supervisor (`cmd/sqlha/`).
 
 ## hanzo-sql: the image, native Quasar HA (`hanzo-sql-ha`), and its reconciler
 
-`ghcr.io/hanzoai/sql` compiles `sqld` (`/usr/local/bin/sqld -> /usr/lib/hanzo-sql/bin/postgres`)
-directly from this repository's PostgreSQL 19 C source fork on `debian:bookworm-slim`
-(zero upstream `FROM postgres:*` image and zero `postgresql-*` apt packages), with source-built
-PostGIS, pgvector, pg_cron, pg_documentdb, `contrib/zap_fdw`, and `contrib/hanzo_iam`, a
-self-contained `entrypoint.sh` (`SQL_*` env vars only), and `sqlha` -> `hanzo-sql-ha`
-(`cmd/sqlha/`), backed directly by `hanzoai/ha` Quasar consensus (`hanzod` Pure-PQ binary ZAP on `127.0.0.1:9182`,
-zero Patroni/Raft/gRPC/etcd).
+`ghcr.io/hanzoai/sql` compiles `sqld`, `sql`, and the full `sql-*` CLI suite
+(`/usr/local/bin/sql* -> /usr/lib/hanzo-sql/bin/*`) 100% from this repository's
+Hanzo SQL 19.0 GA C source fork on Ubuntu 26.04 LTS (OpenSSL 3.5+ native FIPS 203
+MLKEM1024 + FIPS 204 ML-DSA-65 + io_uring AIO, zero upstream `FROM postgres:*`
+image and zero database apt packages), with source-built PostGIS, pgvector,
+pg_cron, `contrib/zap_fdw`, and `contrib/hanzo_iam`, a self-contained
+`entrypoint.sh` (`SQL_*` env vars only), and `sqlha` -> `hanzo-sql-ha`
+(`cmd/sqlha/`), backed directly by `hanzoai/ha` Quasar consensus (`hanzod`
+Pure-PQ binary ZAP on `127.0.0.1:9182`, zero Patroni/Raft/gRPC/etcd).
 
-- `hanzo-sql-ha` accepts ONLY canonical `SQL_*`, `QUASAR_*`, and `ZAP_*` env vars and rejects
-  any `PATRONI_*` env var fail-closed.
+- `AC_INIT([Hanzo SQL], [19.0], [security@hanzo.ai], [hanzo-sql], [https://hanzo.ai/sql])`:
+  `SELECT version();` reports `Hanzo SQL 19.0 ...`, `sqld --version` reports
+  `sqld (Hanzo SQL) 19.0`, and `sql --version` reports `sql (Hanzo SQL) 19.0`,
+  while keeping C extension ABI symbols (`postgres.h`, `PGconn`, `libpq.so.5`,
+  `server_version = 19.0`, `server_version_num = 190000`) intact.
+- `libpq` (`src/interfaces/libpq/fe-connect.c`) natively resolves canonical
+  `SQL_HOST`, `SQL_HOSTADDR`, `SQL_PORT`, `SQL_DB`, `SQL_USER`, `SQL_PASSWORD`,
+  `SQL_PASSFILE`, `SQL_SSLMODE`, `SQL_SSLROOTCERT`, `SQL_SSLCERT`, `SQL_SSLKEY`,
+  `SQL_APPNAME`, and `sql://` URIs first before legacy `PG*` fallbacks.
+- `hanzo-sql-ha` accepts ONLY canonical `SQL_*`, `QUASAR_*`, and `ZAP_*` env vars
+  (default writer lease `/hanzo/ha/sql/writer`, honoring `QUASAR_LEASE_KEY` /
+  `HANZO_HA_LEASE_KEY` overrides) and rejects any `PATRONI_*` env var fail-closed.
 - Primary holds the Quasar writer lease, monotonically advances `hanzo_ha_fence`, and
   fails closed (`ALTER SYSTEM SET default_transaction_read_only = on`,
   `pg_reload_conf()`, and stale writer backend termination) on quorum or lease loss.
 - Standbys write `standby.signal` + `primary_conninfo` pointing at the Quasar lease
   owner, monitor WAL replay LSN, and when `QUASAR_TAKEOVER=1` win highest-LSN
-  selection + Quasar CAS BEFORE running `pg_ctl promote`. Demoted primaries run
-  `pg_rewind` against the new primary before rejoining as standbys.
+  selection + Quasar CAS BEFORE running `sql-ctl promote`. Demoted primaries run
+  `sql-rewind` against the new primary before rejoining as standbys.
 - `docker-entrypoint-initdb.d/02-hanzo-ha-fence.sql` installs `hanzo_ha_fence` and
   `hanzo_ha_assert_writer_epoch(p_service, p_expected_epoch)`.
 

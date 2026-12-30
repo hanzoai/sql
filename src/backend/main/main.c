@@ -383,7 +383,7 @@ init_locale(const char *categoryname, int category, const char *locale)
 static void
 help(const char *progname)
 {
-	printf(_("%s is the PostgreSQL server.\n\n"), progname);
+	printf(_("%s is the Hanzo SQL server.\n\n"), progname);
 	printf(_("Usage:\n  %s [OPTION]...\n\n"), progname);
 	printf(_("Options:\n"));
 	printf(_("  -B NBUFFERS        number of shared buffers\n"));
@@ -445,7 +445,7 @@ check_root(const char *progname)
 #ifndef WIN32
 	if (geteuid() == 0)
 	{
-		write_stderr("\"root\" execution of the PostgreSQL server is not permitted.\n"
+		write_stderr("\"root\" execution of the Hanzo SQL server is not permitted.\n"
 					 "The server must be started under an unprivileged user ID to prevent\n"
 					 "possible system security compromise.  See the documentation for\n"
 					 "more information on how to properly start the server.\n");

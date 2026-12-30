@@ -207,7 +207,7 @@ func TestHanzodZAPStorePersistentPoolReconnectAndSupervisor(t *testing.T) {
 
 	st, err := NewHanzodZAPStore(HanzodZAPStoreConfig{
 		Endpoints:  []string{"zap+pq://" + addr},
-		Service:    "pg",
+		Service:    "sql",
 		NodeID:     "sql-0",
 		TLSConfig:  cliTLS,
 		RequirePQ:  true,

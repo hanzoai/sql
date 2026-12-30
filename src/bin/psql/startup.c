@@ -34,9 +34,11 @@ PsqlSettings pset;
 
 #ifndef WIN32
 #define SYSPSQLRC	"psqlrc"
+#define SQLRC		".sqlrc"
 #define PSQLRC		".psqlrc"
 #else
 #define SYSPSQLRC	"psqlrc"
+#define SQLRC		"sqlrc.conf"
 #define PSQLRC		"psqlrc.conf"
 #endif
 
@@ -268,9 +270,9 @@ main(int argc, char *argv[])
 		values[4] = (options.list_dbs && options.dbname == NULL) ?
 			"postgres" : options.dbname;
 		keywords[5] = "fallback_application_name";
-		values[5] = pset.progname;
+		values[5] = "sql";
 		keywords[6] = "client_encoding";
-		values[6] = (pset.notty || getenv("PGCLIENTENCODING")) ? NULL : "auto";
+		values[6] = (pset.notty || getenv("SQL_CLIENTENCODING") || getenv("PGCLIENTENCODING")) ? NULL : "auto";
 		keywords[7] = NULL;
 		values[7] = NULL;
 
@@ -786,7 +788,10 @@ process_psqlrc(char *argv0)
 	char		rc_file[MAXPGPATH];
 	char		my_exec_path[MAXPGPATH];
 	char		etc_path[MAXPGPATH];
-	char	   *envrc = getenv("PSQLRC");
+	char	   *envrc = getenv("SQLRC");
+
+	if (envrc == NULL || strlen(envrc) == 0)
+		envrc = getenv("PSQLRC");
 
 	if (find_my_exec(argv0, my_exec_path) < 0)
 		pg_fatal("could not find own program executable");
@@ -806,8 +811,14 @@ process_psqlrc(char *argv0)
 	}
 	else if (get_home_path(home))
 	{
-		snprintf(rc_file, MAXPGPATH, "%s/%s", home, PSQLRC);
-		process_psqlrc_file(rc_file);
+		snprintf(rc_file, MAXPGPATH, "%s/%s", home, SQLRC);
+		if (access(rc_file, R_OK) == 0)
+			process_psqlrc_file(rc_file);
+		else
+		{
+			snprintf(rc_file, MAXPGPATH, "%s/%s", home, PSQLRC);
+			process_psqlrc_file(rc_file);
+		}
 	}
 }
 
@@ -848,7 +859,7 @@ process_psqlrc_file(char *filename)
 static void
 showVersion(void)
 {
-	puts("psql (PostgreSQL) " PG_VERSION);
+	puts("sql (Hanzo SQL) " PG_VERSION);
 }
 
 

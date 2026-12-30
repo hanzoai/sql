@@ -52,8 +52,13 @@ get_bin_version(ClusterInfo *cluster)
 		pg_fatal("could not get pg_ctl version data using %s: %s",
 				 cmd, wait_result_to_str(rc));
 
-	if (sscanf(cmd_output, "%*s %*s %d.%d", &v1, &v2) < 1)
-		pg_fatal("could not get pg_ctl version output from %s", cmd);
+	{
+		const char *ver_p = strrchr(cmd_output, ')');
+
+		if ((ver_p ? sscanf(ver_p + 1, "%d.%d", &v1, &v2)
+				   : sscanf(cmd_output, "%*s %*s %d.%d", &v1, &v2)) < 1)
+			pg_fatal("could not get pg_ctl version output from %s", cmd);
+	}
 
 	if (v1 < 10)
 	{
@@ -447,9 +452,16 @@ check_exec(const char *dir, const char *program, bool check_version)
 
 	if (check_version)
 	{
+		const char *expected_prog = program;
+
+		if (strcmp(program, "postgres") == 0)
+			expected_prog = "sqld";
+		else if (strcmp(program, "psql") == 0)
+			expected_prog = "sql";
+
 		pg_strip_crlf(line);
 
-		snprintf(versionstr, sizeof(versionstr), "%s (PostgreSQL) " PG_VERSION, program);
+		snprintf(versionstr, sizeof(versionstr), "%s (Hanzo SQL) " PG_VERSION, expected_prog);
 
 		if (strcmp(line, versionstr) != 0)
 			pg_fatal("check for \"%s\" failed: incorrect version: found \"%s\", expected \"%s\"",

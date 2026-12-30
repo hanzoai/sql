@@ -446,7 +446,8 @@ static const pg_fe_sasl_mech *supported_sasl_mechs[] =
 };
 #define SASL_MECHANISM_COUNT lengthof(supported_sasl_mechs)
 
-/* The connection URI must start with either of the following designators: */
+/* The connection URI must start with one of the following designators: */
+static const char sql_uri_designator[] = "sql://";
 static const char uri_designator[] = "postgresql://";
 static const char short_uri_designator[] = "postgres://";
 
@@ -6286,6 +6287,10 @@ parse_connection_string(const char *connstr, PQExpBuffer errorMessage,
 static int
 uri_prefix_length(const char *connstr)
 {
+	if (strncmp(connstr, sql_uri_designator,
+				sizeof(sql_uri_designator) - 1) == 0)
+		return sizeof(sql_uri_designator) - 1;
+
 	if (strncmp(connstr, uri_designator,
 				sizeof(uri_designator) - 1) == 0)
 		return sizeof(uri_designator) - 1;
@@ -6651,13 +6656,64 @@ conninfo_array_parse(const char *const *keywords, const char *const *values,
  * is not an error condition here --- we just leave the option's value as
  * NULL.
  */
+/*
+ * Look up canonical Hanzo SQL_* environment variables before legacy PG*
+ * variables so native Hanzo SQL tools and clients operate with SQL_* only.
+ */
+static const char *
+sql_canonical_getenv(const char *keyword)
+{
+	const char *envname = NULL;
+	const char *val;
+
+	if (strcmp(keyword, "host") == 0)
+		envname = "SQL_HOST";
+	else if (strcmp(keyword, "hostaddr") == 0)
+		envname = "SQL_HOSTADDR";
+	else if (strcmp(keyword, "port") == 0)
+		envname = "SQL_PORT";
+	else if (strcmp(keyword, "dbname") == 0)
+		envname = "SQL_DB";
+	else if (strcmp(keyword, "user") == 0)
+		envname = "SQL_USER";
+	else if (strcmp(keyword, "password") == 0)
+		envname = "SQL_PASSWORD";
+	else if (strcmp(keyword, "passfile") == 0)
+		envname = "SQL_PASSFILE";
+	else if (strcmp(keyword, "sslmode") == 0)
+		envname = "SQL_SSLMODE";
+	else if (strcmp(keyword, "sslrootcert") == 0)
+		envname = "SQL_SSLROOTCERT";
+	else if (strcmp(keyword, "sslcert") == 0)
+		envname = "SQL_SSLCERT";
+	else if (strcmp(keyword, "sslkey") == 0)
+		envname = "SQL_SSLKEY";
+	else if (strcmp(keyword, "application_name") == 0)
+		envname = "SQL_APPNAME";
+
+	if (envname == NULL)
+		return NULL;
+
+	val = getenv(envname);
+	if (val == NULL || val[0] == '\0')
+		return NULL;
+
+	/*
+	 * Ignore Kubernetes service-link URLs (e.g. SQL_PORT=tcp://10.43.x.x:5432)
+	 * injected when enableServiceLinks=true and a Service is named "sql".
+	 */
+	if (strcmp(keyword, "port") == 0 && strstr(val, "://") != NULL)
+		return NULL;
+
+	return val;
+}
+
 static bool
 conninfo_add_defaults(PQconninfoOption *options, PQExpBuffer errorMessage)
 {
 	PQconninfoOption *option;
 	PQconninfoOption *sslmode_default = NULL,
 			   *sslrootcert = NULL;
-	char	   *tmp;
 
 	/*
 	 * If there's a service spec, use it to obtain any not-explicitly-given
@@ -6673,6 +6729,8 @@ conninfo_add_defaults(PQconninfoOption *options, PQExpBuffer errorMessage)
 	 */
 	for (option = options; option->keyword != NULL; option++)
 	{
+		const char *envval;
+
 		if (strcmp(option->keyword, "sslrootcert") == 0)
 			sslrootcert = option;	/* save for later */
 
@@ -6680,21 +6738,22 @@ conninfo_add_defaults(PQconninfoOption *options, PQExpBuffer errorMessage)
 			continue;			/* Value was in conninfo or service */
 
 		/*
-		 * Try to get the environment variable fallback
+		 * Try canonical Hanzo SQL_* environment variables first, falling back
+		 * to legacy PG* variables only when SQL_* is unset.
 		 */
-		if (option->envvar != NULL)
+		envval = sql_canonical_getenv(option->keyword);
+		if (envval == NULL && option->envvar != NULL)
+			envval = getenv(option->envvar);
+		if (envval != NULL)
 		{
-			if ((tmp = getenv(option->envvar)) != NULL)
+			option->val = strdup(envval);
+			if (!option->val)
 			{
-				option->val = strdup(tmp);
-				if (!option->val)
-				{
-					if (errorMessage)
-						libpq_append_error(errorMessage, "out of memory");
-					return false;
-				}
-				continue;
+				if (errorMessage)
+					libpq_append_error(errorMessage, "out of memory");
+				return false;
 			}
+			continue;
 		}
 
 		/*

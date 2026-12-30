@@ -80,17 +80,17 @@ COPY config/ ./config/
 COPY src/ ./src/
 COPY contrib/ ./contrib/
 
-# Guard source tree invariants (GA 19.0, PR #21 Pure-PQ NID_undef fallback, socket dir)
+# Guard source tree invariants (Hanzo SQL 19.0 GA, PR #21 Pure-PQ NID_undef fallback, socket dir)
 # and compile Hanzo SQL core + built-in contrib + libpq 100% from our C source fork.
 RUN set -eux; \
-    grep -Eq 'AC_INIT\(\[[^]]+\], \[19\.[0-9]+\]' configure.ac; \
+    grep -Fq 'AC_INIT([Hanzo SQL], [19.0], [security@hanzo.ai], [hanzo-sql], [https://hanzo.ai/sql])' configure.ac; \
+    grep -Fq "PACKAGE_NAME='Hanzo SQL'" configure; \
     ! grep -qi 'beta' configure.ac; \
     grep -q 'case NID_undef:' src/backend/libpq/be-secure-openssl.c; \
     grep -q 'case NID_undef:' src/interfaces/libpq/fe-secure-openssl.c; \
     grep -Eq '^#define DEFAULT_PGSOCKET_DIR[[:space:]]+"/var/run/postgresql"' src/include/pg_config_manual.h; \
     ./configure \
         --prefix="${SQL_PREFIX}" \
-        --with-extra-version=" (Hanzo SQL)" \
         --enable-nls \
         --with-icu \
         --with-openssl \
@@ -114,12 +114,12 @@ RUN set -eux; \
     ldconfig
 
 # --- zap_fdw (native ZAP binary protocol on :9651 with Quasar fence enforcement) ---
-RUN make -C /usr/src/hanzo-sql/contrib/zap_fdw USE_PGXS=1 PG_CONFIG="${SQL_PREFIX}/bin/pg_config" \
-    && make -C /usr/src/hanzo-sql/contrib/zap_fdw USE_PGXS=1 PG_CONFIG="${SQL_PREFIX}/bin/pg_config" install
+RUN make -C /usr/src/hanzo-sql/contrib/zap_fdw USE_PGXS=1 PG_CONFIG="${SQL_PREFIX}/bin/sql-config" \
+    && make -C /usr/src/hanzo-sql/contrib/zap_fdw USE_PGXS=1 PG_CONFIG="${SQL_PREFIX}/bin/sql-config" install
 
 # --- hanzo_iam (OAuth validator for Hanzo IAM tokens) ---
-RUN make -C /usr/src/hanzo-sql/contrib/hanzo_iam PG_CONFIG="${SQL_PREFIX}/bin/pg_config" \
-    && make -C /usr/src/hanzo-sql/contrib/hanzo_iam PG_CONFIG="${SQL_PREFIX}/bin/pg_config" install
+RUN make -C /usr/src/hanzo-sql/contrib/hanzo_iam PG_CONFIG="${SQL_PREFIX}/bin/sql-config" \
+    && make -C /usr/src/hanzo-sql/contrib/hanzo_iam PG_CONFIG="${SQL_PREFIX}/bin/sql-config" install
 
 # --- vector extension ---
 ARG SQL_VECTOR_VERSION=v1.0.0
@@ -127,8 +127,8 @@ RUN cd /tmp \
     && curl -fsSL "https://github.com/pgvector/pgvector/archive/refs/tags/${SQL_VECTOR_VERSION}.tar.gz" | tar xz \
     && cd pgvector-* \
     && make clean \
-    && make -j"$(nproc)" OPTFLAGS="" PG_CONFIG="${SQL_PREFIX}/bin/pg_config" \
-    && make install PG_CONFIG="${SQL_PREFIX}/bin/pg_config" \
+    && make -j"$(nproc)" OPTFLAGS="" PG_CONFIG="${SQL_PREFIX}/bin/sql-config" \
+    && make install PG_CONFIG="${SQL_PREFIX}/bin/sql-config" \
     && cd / && rm -rf /tmp/pgvector-*
 
 # --- scheduled jobs extension ---
@@ -136,8 +136,8 @@ ARG SQL_CRON_VERSION=v1.6.8
 RUN cd /tmp \
     && curl -fsSL "https://github.com/citusdata/pg_cron/archive/refs/tags/${SQL_CRON_VERSION}.tar.gz" | tar xz \
     && cd pg_cron-* \
-    && make -j"$(nproc)" PG_CONFIG="${SQL_PREFIX}/bin/pg_config" \
-    && make install PG_CONFIG="${SQL_PREFIX}/bin/pg_config" \
+    && make -j"$(nproc)" PG_CONFIG="${SQL_PREFIX}/bin/sql-config" \
+    && make install PG_CONFIG="${SQL_PREFIX}/bin/sql-config" \
     && cd / && rm -rf /tmp/pg_cron-*
 
 # --- geospatial extension (compiled against our own Hanzo SQL headers) ---
@@ -146,7 +146,7 @@ RUN cd /tmp \
     && curl -fsSL "https://download.osgeo.org/postgis/source/postgis-${SQL_POSTGIS_VERSION}.tar.gz" | tar xz \
     && cd "postgis-${SQL_POSTGIS_VERSION}" \
     && ./configure \
-        --with-pgconfig="${SQL_PREFIX}/bin/pg_config" \
+        --with-pgconfig="${SQL_PREFIX}/bin/sql-config" \
         --without-raster \
         --without-address-standardizer \
     && make -j"$(nproc)" \
@@ -169,16 +169,17 @@ ENV DEBIAN_FRONTEND=noninteractive \
     SQL_PREFIX="${SQL_PREFIX}" \
     PATH="${SQL_PREFIX}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-# Create dedicated sql system user (UID/GID 999) and canonical runtime directories
+# Create dedicated sql system user (UID/GID 999) and canonical Hanzo SQL runtime directories
 RUN set -eux; \
     groupadd -r sql --gid=999; \
-    useradd -r -g sql --uid=999 --home-dir=/var/lib/hanzo/sql --shell=/bin/bash sql; \
-    mkdir -p /var/lib/hanzo/sql /var/lib/postgresql/data /var/run/postgresql /docker-entrypoint-initdb.d /etc/hanzo-sql /etc/postgresql; \
-    ln -sfn /var/lib/postgresql/data /var/lib/hanzo/sql/data; \
-    ln -sfn /var/run/postgresql /var/run/hanzo-sql; \
-    chown -R sql:sql /var/lib/hanzo/sql /var/lib/postgresql /var/run/postgresql; \
-    chmod 2777 /var/run/postgresql; \
-    chmod 700 /var/lib/postgresql/data
+    useradd -r -g sql --uid=999 --home-dir=/var/lib/hanzo-sql --shell=/bin/bash sql; \
+    mkdir -p /var/lib/hanzo-sql/data /var/lib/hanzo/sql /var/lib/postgresql /run/hanzo-sql /docker-entrypoint-initdb.d /etc/hanzo-sql /etc/postgresql; \
+    ln -sfn /var/lib/hanzo-sql/data /var/lib/postgresql/data; \
+    ln -sfn /var/lib/hanzo-sql/data /var/lib/hanzo/sql/data; \
+    ln -sfn /run/hanzo-sql /var/run/postgresql; \
+    chown -R sql:sql /var/lib/hanzo-sql /var/lib/hanzo /var/lib/postgresql /run/hanzo-sql; \
+    chmod 2777 /run/hanzo-sql; \
+    chmod 700 /var/lib/hanzo-sql/data
 
 # Minimal runtime libraries (OpenSSL 3.5+, liburing2, ICU, spatial, gosu, python3 for reconcile)
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -218,18 +219,57 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy self-compiled Hanzo SQL server, libraries, and extensions (00-hanzo-sql.conf takes precedence over system libpq)
+# and expose the complete first-class Hanzo SQL CLI suite (sqld, sql, sql-*) in both ${SQL_PREFIX}/bin and /usr/local/bin.
 COPY --from=builder "${SQL_PREFIX}" "${SQL_PREFIX}"
 RUN set -eux; \
     echo "${SQL_PREFIX}/lib" > /etc/ld.so.conf.d/00-hanzo-sql.conf; \
     ldconfig; \
-    ln -sf "${SQL_PREFIX}/bin/postgres" "${SQL_PREFIX}/bin/sqld"; \
-    ln -sf "${SQL_PREFIX}/bin/postgres" /usr/local/bin/sqld; \
-    ln -sf "${SQL_PREFIX}/bin/pg_ctl" "${SQL_PREFIX}/bin/hanzo-sql-ctl"; \
-    ln -sf "${SQL_PREFIX}/bin/pg_isready" "${SQL_PREFIX}/bin/hanzo-sql-ready"; \
-    ln -sf "${SQL_PREFIX}/bin/initdb" "${SQL_PREFIX}/bin/hanzo-sql-init"; \
-    ln -sf "${SQL_PREFIX}/bin/pg_rewind" "${SQL_PREFIX}/bin/hanzo-sql-rewind"; \
-    ln -sf "${SQL_PREFIX}/bin/pg_basebackup" "${SQL_PREFIX}/bin/hanzo-sql-backup"; \
-    ln -sf "${SQL_PREFIX}/bin/psql" "${SQL_PREFIX}/bin/sql"; \
+    for pair in \
+        postgres:sqld \
+        psql:sql \
+        pg_ctl:sql-ctl \
+        initdb:sql-initdb \
+        pg_rewind:sql-rewind \
+        pg_dump:sql-dump \
+        pg_dumpall:sql-dumpall \
+        pg_restore:sql-restore \
+        pg_basebackup:sql-basebackup \
+        pg_config:sql-config \
+        pg_controldata:sql-controldata \
+        pg_checksums:sql-checksums \
+        pg_resetwal:sql-resetwal \
+        pg_waldump:sql-waldump \
+        pg_walsummary:sql-walsummary \
+        pg_verifybackup:sql-verifybackup \
+        pg_combinebackup:sql-combinebackup \
+        pg_amcheck:sql-amcheck \
+        pg_archivecleanup:sql-archivecleanup \
+        pg_upgrade:sql-upgrade \
+        pgbench:sql-bench \
+        pg_isready:sql-isready \
+        pg_recvlogical:sql-recvlogical \
+        pg_receivewal:sql-receivewal \
+        pg_createsubscriber:sql-createsubscriber \
+        createdb:sql-createdb \
+        dropdb:sql-dropdb \
+        createuser:sql-createuser \
+        dropuser:sql-dropuser \
+        vacuumdb:sql-vacuumdb \
+        reindexdb:sql-reindexdb \
+        clusterdb:sql-clusterdb; \
+    do \
+        src="${pair%%:*}"; \
+        dst="${pair#*:}"; \
+        ln -sfn "${SQL_PREFIX}/bin/${src}" "${SQL_PREFIX}/bin/${dst}"; \
+        ln -sfn "${SQL_PREFIX}/bin/${dst}" "/usr/local/bin/${dst}"; \
+        test -x "${SQL_PREFIX}/bin/${dst}"; \
+        test -x "/usr/local/bin/${dst}"; \
+    done; \
+    ln -sfn "${SQL_PREFIX}/bin/sql-ctl" "${SQL_PREFIX}/bin/hanzo-sql-ctl"; \
+    ln -sfn "${SQL_PREFIX}/bin/sql-isready" "${SQL_PREFIX}/bin/hanzo-sql-ready"; \
+    ln -sfn "${SQL_PREFIX}/bin/sql-initdb" "${SQL_PREFIX}/bin/hanzo-sql-init"; \
+    ln -sfn "${SQL_PREFIX}/bin/sql-rewind" "${SQL_PREFIX}/bin/hanzo-sql-rewind"; \
+    ln -sfn "${SQL_PREFIX}/bin/sql-basebackup" "${SQL_PREFIX}/bin/hanzo-sql-backup"; \
     mkdir -p /usr/lib/postgresql; \
     ln -sfn "${SQL_PREFIX}" "/usr/lib/postgresql/${SQL_MAJOR}"
 
@@ -258,14 +298,17 @@ RUN --network=none --mount=type=bind,source=contrib/zap_fdw/verify-fence.sh,targ
     gosu sql sh /tmp/verify-fence.sh "${SQL_PREFIX}/bin" \
     && gosu sql sh /tmp/verify-pq-zap.sh "${SQL_PREFIX}/bin"
 
-# Build-time verification: GA 19.0 (Hanzo SQL), OpenSSL 3.5+ ML-KEM, shared library
-# integrity, and live Pure-PQ ML-DSA-65 + ML-KEM + SCRAM-SHA-256-PLUS channel binding.
+# Build-time verification: Hanzo SQL 19.0 GA identity, OpenSSL 3.5+ ML-KEM, shared library
+# integrity, canonical SQL_* libpq env vars, and Pure-PQ ML-DSA-65 + ML-KEM + SCRAM-SHA-256-PLUS.
 RUN <<'EOF'
 set -eux
 chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/sqlha /usr/local/bin/reconcile
 /usr/local/bin/reconcile --help >/dev/null
-/usr/local/bin/sqld --version | tee /dev/stderr | grep -Eq '19\.[0-9]+ \(Hanzo SQL\)'
-! /usr/local/bin/sqld --version | grep -qi 'beta'
+/usr/local/bin/sqld --version | tee /dev/stderr | grep -Eq '^sqld \(Hanzo SQL\) 19\.[0-9]+$'
+/usr/local/bin/sql --version | tee /dev/stderr | grep -Eq '^sql \(Hanzo SQL\) 19\.[0-9]+$'
+/usr/local/bin/sql-config --version | tee /dev/stderr | grep -Eq '^Hanzo SQL 19\.[0-9]+$'
+! /usr/local/bin/sqld --version | grep -qiE 'postgres|beta'
+! /usr/local/bin/sql --version | grep -qiE 'postgres|psql|beta'
 openssl version
 openssl list -kem-algorithms | grep -q 'MLKEM1024'
 for so in vector.so pg_cron.so postgis-3.so zap_fdw.so hanzo_iam.so; do
@@ -278,24 +321,25 @@ openssl req -x509 -newkey ML-DSA-65 -nodes -days 1 -subj "/CN=localhost" \
     -keyout "$TDIR/tls/server.key" -out "$TDIR/tls/server.crt" 2>/dev/null
 chown sql:sql "$TDIR/tls/server.key" "$TDIR/tls/server.crt"
 chmod 0600 "$TDIR/tls/server.key"
-gosu sql "${SQL_PREFIX}/bin/hanzo-sql-init" -D "$TDIR/data" -U hanzo --auth-local=trust --auth-host=scram-sha-256 >/dev/null
-gosu sql "${SQL_PREFIX}/bin/hanzo-sql-ctl" -D "$TDIR/data" -l "$TDIR/sql.log" \
+gosu sql /usr/local/bin/sql-initdb -D "$TDIR/data" -U hanzo --auth-local=trust --auth-host=scram-sha-256 >/dev/null
+gosu sql /usr/local/bin/sql-ctl -D "$TDIR/data" -l "$TDIR/sql.log" \
     -o "-p 15432 -k $TDIR -c listen_addresses=127.0.0.1 -c ssl=on -c ssl_min_protocol_version=TLSv1.3 -c ssl_groups=MLKEM1024 -c ssl_cert_file=$TDIR/tls/server.crt -c ssl_key_file=$TDIR/tls/server.key -c password_encryption=scram-sha-256 -c shared_preload_libraries='vector,pg_cron,zap_fdw'" \
     -w start
-gosu sql "${SQL_PREFIX}/bin/sql" -h "$TDIR" -p 15432 -U hanzo -d postgres -v ON_ERROR_STOP=1 \
+gosu sql /usr/local/bin/sql -h "$TDIR" -p 15432 -U hanzo -d postgres -v ON_ERROR_STOP=1 \
     -c "ALTER ROLE hanzo WITH PASSWORD 'pq-selftest-pass';"
-PGPASSWORD='pq-selftest-pass' PGSSLMODE=require PGCHANNELBINDING=require \
-    "${SQL_PREFIX}/bin/sql" -h 127.0.0.1 -p 15432 -U hanzo -d postgres -XAt -v ON_ERROR_STOP=1 \
-    -c "SELECT 'PQ_SCRAM_PLUS_OK', ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid();" \
-    | tee /dev/stderr | grep -q 'PQ_SCRAM_PLUS_OK|t|TLSv1.3'
-gosu sql "${SQL_PREFIX}/bin/hanzo-sql-ctl" -D "$TDIR/data" -m fast -w stop
+SQL_HOST=127.0.0.1 SQL_PORT=15432 SQL_USER=hanzo SQL_DB=postgres \
+SQL_PASSWORD='pq-selftest-pass' SQL_SSLMODE=require PGCHANNELBINDING=require \
+    /usr/local/bin/sql -XAt -v ON_ERROR_STOP=1 \
+    -c "SELECT 'PQ_SCRAM_PLUS_OK', ssl, version, current_setting('server_version'), current_setting('server_version_num'), split_part(pg_catalog.version(), ' on ', 1) FROM pg_stat_ssl WHERE pid = pg_backend_pid();" \
+    | tee /dev/stderr | grep -Eq '^PQ_SCRAM_PLUS_OK\|t\|TLSv1\.3\|19\.[0-9]+\|1900[0-9]{2}\|Hanzo SQL 19\.[0-9]+$'
+gosu sql /usr/local/bin/sql-ctl -D "$TDIR/data" -m fast -w stop
 rm -rf "$TDIR"
 EOF
 
-VOLUME /var/lib/postgresql/data
+VOLUME /var/lib/hanzo-sql/data
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --retries=3 \
-    CMD /usr/lib/hanzo-sql/bin/hanzo-sql-ready -U "${SQL_USER:?}" || exit 1
+    CMD /usr/local/bin/sql-isready -U "${SQL_USER:?}" || exit 1
 
 EXPOSE 5432 9651
 

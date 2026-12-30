@@ -425,8 +425,8 @@ func TestPQZAPProxyRejectsStandbyAndDemotedSupervisor(t *testing.T) {
 	store := lease.NewMemoryStore("quasar-1")
 
 	// 1. Standby supervisor (sql-0 holds active lease, sql-1 is standby with WriteAuthorized=false).
-	_, _, err := store.Create(ctx, "/hanzo/ha/pg/writer", lease.WriterLease{
-		Key: "/hanzo/ha/pg/writer", Node: "sql-0", Addr: "10.0.0.10:5432",
+	_, _, err := store.Create(ctx, "/hanzo/ha/sql/writer", lease.WriterLease{
+		Key: "/hanzo/ha/sql/writer", Node: "sql-0", Addr: "10.0.0.10:5432",
 		Epoch: 1, TTLSec: 30, UpdatedAt: now, ExpiresAt: now.Add(30 * time.Second),
 	})
 	if err != nil {

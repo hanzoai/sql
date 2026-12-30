@@ -19,20 +19,43 @@ set -eu
 : "${SQL_REPLICATION_USER:?SQL_REPLICATION_USER is required}"
 : "${SQL_REPLICATION_PASSWORD:?SQL_REPLICATION_PASSWORD is required}"
 
-export SQL_DATA="${SQL_DATA:-/var/lib/postgresql/data/pgdata}"
+if [ ! -L /var/lib/postgresql/data ] && [ -d /var/lib/postgresql/data ]; then
+  mkdir -p /var/lib/hanzo-sql
+  if [ -L /var/lib/hanzo-sql/data ] || [ ! -e /var/lib/hanzo-sql/data ] || [ -z "$(ls -A /var/lib/hanzo-sql/data 2>/dev/null)" ]; then
+    rm -rf /var/lib/hanzo-sql/data
+    ln -sfn /var/lib/postgresql/data /var/lib/hanzo-sql/data
+  fi
+fi
+
+if [ -z "${SQL_DATA:-}" ]; then
+  if [ -s /var/lib/postgresql/data/pgdata/PG_VERSION ]; then
+    SQL_DATA="/var/lib/postgresql/data/pgdata"
+  else
+    SQL_DATA="/var/lib/hanzo-sql/data"
+  fi
+fi
+export SQL_DATA
 export QUASAR_ENDPOINTS="${QUASAR_ENDPOINTS:-127.0.0.1:9182}"
-export QUASAR_LEASE_KEY="${QUASAR_LEASE_KEY:-/hanzo/ha/pg/writer}"
+export QUASAR_LEASE_KEY="${QUASAR_LEASE_KEY:-${HANZO_HA_LEASE_KEY:-/hanzo/ha/sql/writer}}"
 export QUASAR_LEASE_TTL="${QUASAR_LEASE_TTL:-30s}"
 export QUASAR_RENEW_INTERVAL="${QUASAR_RENEW_INTERVAL:-5s}"
 export QUASAR_DURABILITY="${QUASAR_DURABILITY:-financial_sync_strict}"
 
 SQL_RUN_USER="${SQL_RUN_USER:-sql}"
 
-# Ensure socket and data directories belong to the dedicated runtime user (UID 999).
+# Ensure socket (/run/hanzo-sql <-> /var/run/postgresql) and data directories belong to UID 999 (sql).
 # Walking a populated directory on every boot is slow, so only a mismatch is repaired.
-mkdir -p /var/run/postgresql "$SQL_DATA"
-[ "$(stat -c %U /var/run/postgresql)" = "$SQL_RUN_USER" ] || chown "${SQL_RUN_USER}:${SQL_RUN_USER}" /var/run/postgresql
-chmod 2777 /var/run/postgresql
+if [ ! -L /var/run/postgresql ] && [ -d /var/run/postgresql ]; then
+  ln -sfn /var/run/postgresql /run/hanzo-sql
+  sock_dir="/var/run/postgresql"
+else
+  mkdir -p /run/hanzo-sql
+  ln -sfn /run/hanzo-sql /var/run/postgresql
+  sock_dir="/run/hanzo-sql"
+fi
+mkdir -p "$SQL_DATA"
+[ "$(stat -c %U "$sock_dir")" = "$SQL_RUN_USER" ] || chown "${SQL_RUN_USER}:${SQL_RUN_USER}" "$sock_dir"
+chmod 2777 "$sock_dir"
 
 parent=$(dirname "$SQL_DATA")
 [ "$(stat -c %U "$parent")" = "$SQL_RUN_USER" ] || chown -R "${SQL_RUN_USER}:${SQL_RUN_USER}" "$parent"

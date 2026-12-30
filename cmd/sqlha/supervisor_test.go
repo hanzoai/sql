@@ -59,7 +59,7 @@ type mockSQLResult struct{}
 func (mockSQLResult) LastInsertId() (int64, error) { return 0, nil }
 func (mockSQLResult) RowsAffected() (int64, error) { return 1, nil }
 
-// mockSQLExecutor models PostgreSQL fence table, read-only GUC, recovery state, LSN, and backend termination.
+// mockSQLExecutor models Hanzo SQL fence table, read-only GUC, recovery state, LSN, and backend termination.
 type mockSQLExecutor struct {
 	mu                sync.Mutex
 	readOnly          bool
@@ -241,9 +241,9 @@ func baseTestConfig(nodeID, addr string) Config {
 	return Config{
 		NodeID:              nodeID,
 		AdvertiseAddr:       addr,
-		DataDir:             "/var/lib/postgresql/data/pgdata",
+		DataDir:             "/var/lib/hanzo-sql/data",
 		ConfigFile:          "/etc/hanzo-sql/sql.conf",
-		SocketDir:           "/var/run/postgresql",
+		SocketDir:           "/run/hanzo-sql",
 		Port:                5432,
 		User:                "hanzo",
 		DB:                  "hanzo",
@@ -251,8 +251,8 @@ func baseTestConfig(nodeID, addr string) Config {
 		ReplicationUser:     "replicator",
 		ReplicationPassword: "replpw",
 		HAEndpoints:         []string{"127.0.0.1:9182"},
-		LeaseKey:            "/hanzo/ha/pg/writer",
-		ServiceName:         "pg",
+		LeaseKey:            "/hanzo/ha/sql/writer",
+		ServiceName:         "sql",
 		LeaseTTL:            30 * time.Second,
 		RenewInterval:       5 * time.Second,
 		Takeover:            true,
@@ -302,7 +302,7 @@ func TestConfigParsingAndDefaults(t *testing.T) {
 	if len(cfg.HAEndpoints) != 1 || cfg.HAEndpoints[0] != "127.0.0.1:9182" {
 		t.Fatalf("unexpected default HA endpoints: %v", cfg.HAEndpoints)
 	}
-	if cfg.LeaseKey != "/hanzo/ha/pg/writer" {
+	if cfg.LeaseKey != "/hanzo/ha/sql/writer" {
 		t.Fatalf("unexpected default lease key: %q", cfg.LeaseKey)
 	}
 	if cfg.LeaseTTL != 30*time.Second || cfg.RenewInterval != 5*time.Second {
@@ -315,9 +315,9 @@ func TestConfigParsingAndDefaults(t *testing.T) {
 		t.Fatalf("expected default Takeover=false when QUASAR_TAKEOVER unset")
 	}
 
-	// Custom overrides.
+	// Custom overrides (including live-cluster QUASAR_LEASE_KEY / HANZO_HA_LEASE_KEY=/hanzo/ha/pg/writer compatibility).
 	env["QUASAR_ENDPOINTS"] = "10.0.0.1:9182, 10.0.0.2:9182"
-	env["QUASAR_LEASE_KEY"] = "/hanzo/ha/pg/custom"
+	env["QUASAR_LEASE_KEY"] = "/hanzo/ha/pg/writer"
 	env["QUASAR_LEASE_TTL"] = "45s"
 	env["QUASAR_RENEW_INTERVAL"] = "10s"
 	env["QUASAR_TAKEOVER"] = "1"
@@ -325,6 +325,18 @@ func TestConfigParsingAndDefaults(t *testing.T) {
 	cfg, err = LoadConfigFromEnv(func(k string) string { return env[k] }, []string{"SQL_NODE_ID=sql-0"})
 	if err != nil {
 		t.Fatalf("unexpected override error: %v", err)
+	}
+	if cfg.LeaseKey != "/hanzo/ha/pg/writer" {
+		t.Fatalf("expected QUASAR_LEASE_KEY override to be honored, got %q", cfg.LeaseKey)
+	}
+	delete(env, "QUASAR_LEASE_KEY")
+	env["HANZO_HA_LEASE_KEY"] = "/hanzo/ha/pg/writer"
+	cfg, err = LoadConfigFromEnv(func(k string) string { return env[k] }, []string{"SQL_NODE_ID=sql-0"})
+	if err != nil {
+		t.Fatalf("unexpected override error: %v", err)
+	}
+	if cfg.LeaseKey != "/hanzo/ha/pg/writer" {
+		t.Fatalf("expected HANZO_HA_LEASE_KEY override to be honored, got %q", cfg.LeaseKey)
 	}
 	if len(cfg.HAEndpoints) != 2 || cfg.HAEndpoints[1] != "10.0.0.2:9182" {
 		t.Fatalf("unexpected endpoints: %v", cfg.HAEndpoints)
@@ -389,7 +401,7 @@ func TestPrimaryAcquireAndFenceEpochAdvance(t *testing.T) {
 	if err := sup.ReconcileOnce(ctx); err != nil {
 		t.Fatalf("ReconcileOnce renew: %v", err)
 	}
-	rec, err := store.Get(ctx, "/hanzo/ha/pg/writer")
+	rec, err := store.Get(ctx, "/hanzo/ha/sql/writer")
 	if err != nil || !rec.Exists || rec.Lease.Epoch != 1 || !rec.Lease.UpdatedAt.Equal(now) {
 		t.Fatalf("expected renewed lease at epoch 1 updated=%v, got %+v err=%v", now, rec, err)
 	}
@@ -448,8 +460,8 @@ func TestStandbyPromotionOnlyAfterQuasarCASWinAndHighestLSN(t *testing.T) {
 	now := time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)
 
 	// Seed an active lease owned by sql-0 at epoch 1.
-	ok, rec1, err := store.Create(ctx, "/hanzo/ha/pg/writer", lease.WriterLease{
-		Key:       "/hanzo/ha/pg/writer",
+	ok, rec1, err := store.Create(ctx, "/hanzo/ha/sql/writer", lease.WriterLease{
+		Key:       "/hanzo/ha/sql/writer",
 		Node:      "sql-0",
 		Addr:      "10.0.0.10:5432",
 		Epoch:     1,
@@ -468,7 +480,7 @@ func TestStandbyPromotionOnlyAfterQuasarCASWinAndHighestLSN(t *testing.T) {
 	proc2 := &mockProcessController{}
 	proc2.onPromote = func() {
 		// Verify Quasar CAS ALREADY committed epoch 2 owned by sql-2 BEFORE Promote() ran!
-		cur, gerr := store.Get(ctx, "/hanzo/ha/pg/writer")
+		cur, gerr := store.Get(ctx, "/hanzo/ha/sql/writer")
 		if gerr != nil || !cur.Exists || cur.Lease.Node != "sql-2" || cur.Lease.Epoch != 2 {
 			t.Errorf("SAFETY VIOLATION: Promote() called before Quasar CAS lease win! store=%+v err=%v", cur, gerr)
 		}
@@ -531,7 +543,7 @@ func TestStandbyPromotionOnlyAfterQuasarCASWinAndHighestLSN(t *testing.T) {
 	if proc1.promoteCalls != 0 {
 		t.Fatalf("lower-LSN standby sql-1 must NOT promote, got %d calls", proc1.promoteCalls)
 	}
-	curAfterYield, _ := store.Get(ctx, "/hanzo/ha/pg/writer")
+	curAfterYield, _ := store.Get(ctx, "/hanzo/ha/sql/writer")
 	if curAfterYield.ModRev != rec1.ModRev {
 		t.Fatalf("lower-LSN standby must NOT modify Quasar lease")
 	}
@@ -559,8 +571,8 @@ func TestStandbyTakeoverDisabledNeverPromotes(t *testing.T) {
 	store := lease.NewMemoryStore("quasar-1")
 	now := time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)
 
-	_, _, _ = store.Create(ctx, "/hanzo/ha/pg/writer", lease.WriterLease{
-		Key: "/hanzo/ha/pg/writer", Node: "sql-0", Addr: "10.0.0.10:5432",
+	_, _, _ = store.Create(ctx, "/hanzo/ha/sql/writer", lease.WriterLease{
+		Key: "/hanzo/ha/sql/writer", Node: "sql-0", Addr: "10.0.0.10:5432",
 		Epoch: 1, TTLSec: 30, UpdatedAt: now, ExpiresAt: now.Add(30 * time.Second),
 	})
 
@@ -613,10 +625,10 @@ func TestDemotedPrimaryRewindAndRejoinFlow(t *testing.T) {
 
 	// Quorum heals, and sql-1 has meanwhile won epoch 2.
 	store.SetAvailable(true)
-	rec1, _ := store.Get(ctx, "/hanzo/ha/pg/writer")
+	rec1, _ := store.Get(ctx, "/hanzo/ha/sql/writer")
 	now = now.Add(35 * time.Second)
-	ok, _, err := store.CompareAndSwap(ctx, "/hanzo/ha/pg/writer", rec1.ModRev, lease.WriterLease{
-		Key:       "/hanzo/ha/pg/writer",
+	ok, _, err := store.CompareAndSwap(ctx, "/hanzo/ha/sql/writer", rec1.ModRev, lease.WriterLease{
+		Key:       "/hanzo/ha/sql/writer",
 		Node:      "sql-1",
 		Addr:      "10.0.0.11:5432",
 		Epoch:     2,
@@ -664,8 +676,8 @@ func TestConcurrentStandbyTakeoverRaceSingleWinner(t *testing.T) {
 	store := lease.NewMemoryStore("quasar-1")
 	baseTime := time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)
 
-	_, _, err := store.Create(ctx, "/hanzo/ha/pg/writer", lease.WriterLease{
-		Key: "/hanzo/ha/pg/writer", Node: "sql-0", Addr: "10.0.0.10:5432",
+	_, _, err := store.Create(ctx, "/hanzo/ha/sql/writer", lease.WriterLease{
+		Key: "/hanzo/ha/sql/writer", Node: "sql-0", Addr: "10.0.0.10:5432",
 		Epoch: 1, TTLSec: 30, UpdatedAt: baseTime, ExpiresAt: baseTime.Add(30 * time.Second),
 	})
 	if err != nil {
@@ -737,10 +749,10 @@ func TestFailClosedDemotionOnLeaseLossToPeer(t *testing.T) {
 	}
 
 	// Another node sql-1 wins epoch 2 in Quasar while sql-0 still thinks it is primary.
-	rec1, _ := store.Get(ctx, "/hanzo/ha/pg/writer")
+	rec1, _ := store.Get(ctx, "/hanzo/ha/sql/writer")
 	now = now.Add(35 * time.Second)
-	ok, _, err := store.CompareAndSwap(ctx, "/hanzo/ha/pg/writer", rec1.ModRev, lease.WriterLease{
-		Key: "/hanzo/ha/pg/writer", Node: "sql-1", Addr: "10.0.0.11:5432",
+	ok, _, err := store.CompareAndSwap(ctx, "/hanzo/ha/sql/writer", rec1.ModRev, lease.WriterLease{
+		Key: "/hanzo/ha/sql/writer", Node: "sql-1", Addr: "10.0.0.11:5432",
 		Epoch: 2, TTLSec: 30, UpdatedAt: now, ExpiresAt: now.Add(30 * time.Second),
 	})
 	if err != nil || !ok {
@@ -772,8 +784,8 @@ func TestFinancialSyncStrictFailsClosedWithoutSyncStandby(t *testing.T) {
 	store := lease.NewMemoryStore("quasar-1")
 	now := time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)
 
-	_, _, _ = store.Create(ctx, "/hanzo/ha/pg/writer", lease.WriterLease{
-		Key: "/hanzo/ha/pg/writer", Node: "sql-0", Addr: "10.0.0.10:5432",
+	_, _, _ = store.Create(ctx, "/hanzo/ha/sql/writer", lease.WriterLease{
+		Key: "/hanzo/ha/sql/writer", Node: "sql-0", Addr: "10.0.0.10:5432",
 		Epoch: 1, TTLSec: 30, UpdatedAt: now, ExpiresAt: now.Add(30 * time.Second),
 	})
 
@@ -839,8 +851,8 @@ func TestCanonicalSQLDataPlaneAndPQHanzodZAPFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfigFromEnv with Pure-PQ HanzodZAP TLS: %v", err)
 	}
-	if cfg.LeaseKey != spec.LeaseKey || cfg.LeaseKey != "/hanzo/ha/pg/writer" {
-		t.Fatalf("expected canonical sql lease key %q, got %q", spec.LeaseKey, cfg.LeaseKey)
+	if cfg.LeaseKey != "/hanzo/ha/sql/writer" {
+		t.Fatalf("expected canonical sql lease key %q, got %q", "/hanzo/ha/sql/writer", cfg.LeaseKey)
 	}
 	if cfg.Domain != spec.Domain || cfg.Domain != quasarha.DomainDataSQL {
 		t.Fatalf("expected canonical sql domain %q, got %q", quasarha.DomainDataSQL, cfg.Domain)

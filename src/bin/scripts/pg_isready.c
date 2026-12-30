@@ -136,7 +136,8 @@ main(int argc, char **argv)
 	 * Get the host and port so we can display them in our output
 	 */
 	if (pgdbname &&
-		(strncmp(pgdbname, "postgresql://", 13) == 0 ||
+		(strncmp(pgdbname, "sql://", 6) == 0 ||
+		 strncmp(pgdbname, "postgresql://", 13) == 0 ||
 		 strncmp(pgdbname, "postgres://", 11) == 0 ||
 		 strchr(pgdbname, '=') != NULL))
 	{
@@ -222,7 +223,7 @@ main(int argc, char **argv)
 static void
 help(const char *progname)
 {
-	printf(_("%s issues a connection check to a PostgreSQL database.\n\n"), progname);
+	printf(_("%s issues a connection check to a Hanzo SQL database.\n\n"), progname);
 	printf(_("Usage:\n"));
 	printf(_("  %s [OPTION]...\n"), progname);
 

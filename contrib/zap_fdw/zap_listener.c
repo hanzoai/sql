@@ -1499,9 +1499,6 @@ zap_resolve_database(void)
     db = getenv("SQL_DB");
     if (db && db[0] != '\0')
         return db;
-    db = getenv("POSTGRES_DB");
-    if (db && db[0] != '\0')
-        return db;
     return "postgres";
 }
 
@@ -1539,7 +1536,7 @@ zap_check_role_setting(char **value, void **extra, GucSource source)
 {
 	if (*value && (!(*value)[0] || strlen(*value) >= NAMEDATALEN))
 	{
-		GUC_check_errdetail("Specify a nonempty PostgreSQL role name shorter than NAMEDATALEN.");
+		GUC_check_errdetail("Specify a nonempty Hanzo SQL role name shorter than NAMEDATALEN.");
 		return false;
 	}
 	return true;

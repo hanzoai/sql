@@ -6841,7 +6841,7 @@ main(int argc, char **argv)
 		}
 		if (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)
 		{
-			puts("pgbench (PostgreSQL) " PG_VERSION);
+			printf("%s (Hanzo SQL) " PG_VERSION "\n", get_progname(argv[0]));
 			exit(0);
 		}
 	}
@@ -7194,7 +7194,11 @@ main(int argc, char **argv)
 			dbName = argv[optind++];
 		else
 		{
-			if ((env = getenv("PGDATABASE")) != NULL && *env != '\0')
+			if ((env = getenv("SQL_DB")) != NULL && *env != '\0')
+				dbName = env;
+			else if ((env = getenv("PGDATABASE")) != NULL && *env != '\0')
+				dbName = env;
+			else if ((env = getenv("SQL_USER")) != NULL && *env != '\0')
 				dbName = env;
 			else if ((env = getenv("PGUSER")) != NULL && *env != '\0')
 				dbName = env;

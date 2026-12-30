@@ -38,18 +38,37 @@ require_env() {
 require_env SQL_USER
 require_env SQL_DB
 
-SQL_DATA="${SQL_DATA:-/var/lib/postgresql/data}"
+SQL_DATA="${SQL_DATA:-/var/lib/hanzo-sql/data}"
 SQL_RUN_USER="${SQL_RUN_USER:-sql}"
 export SQL_DATA
 export PGDATA="$SQL_DATA"
 
 SQL_BIN_DIR="/usr/lib/hanzo-sql/bin"
 
-# Ensure runtime socket and data directories exist and drop privileges to UID 999 (sql).
+# Ensure runtime socket (/run/hanzo-sql <-> /var/run/postgresql) and canonical data
+# (/var/lib/hanzo-sql/data <-> /var/lib/postgresql/data) directories resolve identically
+# across legacy and canonical volume mounts, and drop privileges to UID 999 (sql).
 if [ "$(id -u)" = "0" ]; then
-  mkdir -p /var/run/postgresql "$SQL_DATA"
-  chown "${SQL_RUN_USER}:${SQL_RUN_USER}" /var/run/postgresql
-  chmod 2777 /var/run/postgresql
+  if [ ! -L /var/run/postgresql ] && [ -d /var/run/postgresql ]; then
+    ln -sfn /var/run/postgresql /run/hanzo-sql
+    sock_dir="/var/run/postgresql"
+  else
+    mkdir -p /run/hanzo-sql
+    ln -sfn /run/hanzo-sql /var/run/postgresql
+    sock_dir="/run/hanzo-sql"
+  fi
+  chown "${SQL_RUN_USER}:${SQL_RUN_USER}" "$sock_dir"
+  chmod 2777 "$sock_dir"
+
+  if [ ! -L /var/lib/postgresql/data ] && [ -d /var/lib/postgresql/data ]; then
+    mkdir -p /var/lib/hanzo-sql
+    if [ -L /var/lib/hanzo-sql/data ] || [ ! -e /var/lib/hanzo-sql/data ] || [ -z "$(ls -A /var/lib/hanzo-sql/data 2>/dev/null)" ]; then
+      rm -rf /var/lib/hanzo-sql/data
+      ln -sfn /var/lib/postgresql/data /var/lib/hanzo-sql/data
+    fi
+  fi
+
+  mkdir -p "$SQL_DATA"
   if [ "$(stat -c %u "$SQL_DATA")" != "$(id -u "$SQL_RUN_USER")" ]; then
     chown -R "${SQL_RUN_USER}:${SQL_RUN_USER}" "$SQL_DATA"
   fi
@@ -91,7 +110,7 @@ if [ ! -s "$SQL_DATA/PG_VERSION" ]; then
   temp_server_started=0
   cleanup() {
     if [ "$temp_server_started" -eq 1 ]; then
-      "${SQL_BIN_DIR}/hanzo-sql-ctl" -D "$SQL_DATA" -m fast -w stop >/dev/null 2>&1 || true
+      "${SQL_BIN_DIR}/sql-ctl" -D "$SQL_DATA" -m fast -w stop >/dev/null 2>&1 || true
     fi
     if [ -n "$pwfile" ] && [ -f "$pwfile" ]; then
       rm -f "$pwfile"
@@ -106,7 +125,7 @@ if [ ! -s "$SQL_DATA/PG_VERSION" ]; then
     init_args+=(--pwfile="$pwfile")
   fi
 
-  "${SQL_BIN_DIR}/hanzo-sql-init" "${init_args[@]}"
+  "${SQL_BIN_DIR}/sql-initdb" "${init_args[@]}"
 
   if [ -n "$pwfile" ] && [ -f "$pwfile" ]; then
     rm -f "$pwfile"
@@ -127,7 +146,7 @@ if [ ! -s "$SQL_DATA/PG_VERSION" ]; then
   done
   ctl_opts+=" -c listen_addresses=''"
 
-  "${SQL_BIN_DIR}/hanzo-sql-ctl" -D "$SQL_DATA" -o "$ctl_opts" -w start
+  "${SQL_BIN_DIR}/sql-ctl" -D "$SQL_DATA" -o "$ctl_opts" -w start
   temp_server_started=1
 
   if [ "$SQL_DB" != "postgres" ]; then
@@ -178,7 +197,7 @@ if [ ! -s "$SQL_DATA/PG_VERSION" ]; then
     done
   fi
 
-  "${SQL_BIN_DIR}/hanzo-sql-ctl" -D "$SQL_DATA" -m fast -w stop
+  "${SQL_BIN_DIR}/sql-ctl" -D "$SQL_DATA" -m fast -w stop
   temp_server_started=0
   trap - EXIT
 fi

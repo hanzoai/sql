@@ -219,7 +219,9 @@ main(int argc, char *argv[])
 		}
 		else
 		{
-			if (getenv("PGUSER"))
+			if (getenv("SQL_USER"))
+				newuser = getenv("SQL_USER");
+			else if (getenv("PGUSER"))
 				newuser = getenv("PGUSER");
 			else
 				newuser = get_user_name_or_exit(progname);
