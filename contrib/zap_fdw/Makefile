@@ -20,3 +20,7 @@ top_builddir = ../..
 include $(top_builddir)/src/Makefile.global
 include $(top_srcdir)/contrib/contrib-global.mk
 endif
+
+.PHONY: test-standby
+test-standby: test_standby.c zap_protocol.h
+	$(CC) -Wall -Wextra -Werror -std=c11 -I. test_standby.c -o test_standby && ./test_standby && rm -f test_standby

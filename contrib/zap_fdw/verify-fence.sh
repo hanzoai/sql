@@ -8,11 +8,13 @@ B=$1 L=${2:-}
 CTL="$B/sql-ctl"; [ -x "$CTL" ] || CTL="$B/pg_ctl"
 INITDB="$B/sql-initdb"; [ -x "$INITDB" ] || INITDB="$B/initdb"
 SQLCLI="$B/sql"; [ -x "$SQLCLI" ] || SQLCLI="$B/psql"
+BACKUP="$B/sql-basebackup"; [ -x "$BACKUP" ] || BACKUP="$B/pg_basebackup"
 w=$(mktemp -d)
 cd "$w"
 cleanup() {
   status=$?
-  [ "$status" = 0 ] || tail -n 15 log 2>/dev/null
+  [ "$status" = 0 ] || { tail -n 15 log 2>/dev/null || :; tail -n 15 standby.log 2>/dev/null || :; }
+  "$CTL" -D standby -m immediate stop >/dev/null 2>&1 || :
   "$CTL" -D data -m immediate stop >/dev/null 2>&1 || :
   rm -rf "$w"
 }
@@ -168,6 +170,59 @@ out=$(zap '/exec INSERT INTO t VALUES (5)')
 wait $!
 case $out in "000 closed") ;; *) check "a terminated worker did not stop waiting: $out" ;; esac
 sh lift.sh
+
+# read-only startup: workers must NOT crashloop on CREATE TABLE IF NOT EXISTS _entities
+sql -c "ALTER SYSTEM SET default_transaction_read_only = 'on'" >/dev/null
+"$CTL" -D data -l log -w restart >/dev/null
+out=$(zap '/query SELECT 1 AS ok')
+case $out in 200*) ;; *) check "read-only startup failed read query: $out" ;; esac
+out=$(zap '/exec INSERT INTO t VALUES (98)')
+case $out in 200*) check "read-only startup acknowledged a write: $out" ;; esac
+sh lift.sh
+out=$(zap '/exec INSERT INTO t VALUES (99)')
+case $out in 200*) ;; *) check "primary failed write after lifting read-only startup: $out" ;; esac
+
+# hot standby: zap listener starts cleanly at consistent state, serves read-only
+# queries without CREATE TABLE crashloops, rejects writes, and promotes cleanly
+sql -c 'DROP TABLE IF EXISTS _entities, _zap_kv'
+"$BACKUP" -h "$w" -p 27540 -D standby -R -X stream >/dev/null
+ZS=27543
+cat >>standby/postgresql.conf <<EOF
+port = 27542
+listen_addresses = ''
+unix_socket_directories = '$w'
+hot_standby = on
+zap.port = $ZS
+EOF
+"$CTL" -D standby -l standby.log -w start >/dev/null
+# wait until standby is serving read-only queries
+for i in $(seq 1 100); do
+  [ "$("$SQLCLI" -X -h "$w" -p 27542 -d postgres -Atqc 'SELECT pg_is_in_recovery()')" = t ] && break
+  sleep 0.1
+done
+out=$(Z=$ZS; zap '/query SELECT count(*) AS n FROM t')
+case $out in 200*) ;; *) check "hot standby failed read-only ZAP query: $out" ;; esac
+out=$(Z=$ZS; zap '/exec INSERT INTO t VALUES (100)')
+case $out in 200*) check "hot standby acknowledged a ZAP write: $out" ;; esac
+[ "$("$SQLCLI" -X -h "$w" -p 27542 -d postgres -Atqc "SELECT to_regclass('_entities') IS NULL")" = t ] ||
+  check "hot standby unexpectedly created _entities during recovery"
+if grep -q 'cannot execute CREATE TABLE in a read-only transaction' standby.log; then
+  check "hot standby attempted CREATE TABLE in read-only transaction"
+fi
+if grep -q 'background worker "zap listener".*exited with exit code 1' standby.log; then
+  check "hot standby zap listener worker crashlooped"
+fi
+
+# promote hot standby to primary: writes and lazy _entities provisioning work cleanly
+"$CTL" -D standby -w promote >/dev/null
+for i in $(seq 1 100); do
+  [ "$("$SQLCLI" -X -h "$w" -p 27542 -d postgres -Atqc 'SELECT pg_is_in_recovery()')" = f ] && break
+  sleep 0.1
+done
+out=$(Z=$ZS; zap '/exec INSERT INTO t VALUES (101)')
+case $out in 200*) ;; *) check "promoted standby failed ZAP write: $out" ;; esac
+[ "$("$SQLCLI" -X -h "$w" -p 27542 -d postgres -Atqc "SELECT to_regclass('_entities') IS NOT NULL")" = t ] ||
+  check "promoted standby did not lazily ensure _entities"
 
 [ $bad = 0 ] && echo "verify-fence: ok"
 exit $bad

@@ -890,3 +890,69 @@ func TestCanonicalSQLDataPlaneAndPQHanzodZAPFailClosed(t *testing.T) {
 		t.Fatalf("unexpected HanzodZAPStore Pure-PQ TLSConfig: %+v", gotTLS)
 	}
 }
+
+func TestStandbyNeverExecutesDDLAndPromotesCleanly(t *testing.T) {
+	ctx := context.Background()
+	store := lease.NewMemoryStore("quasar-1")
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	// sql-0 holds the active writer lease.
+	_, _, err := store.Create(ctx, "/hanzo/ha/sql/writer", lease.WriterLease{
+		Key: "/hanzo/ha/sql/writer", Node: "sql-0", Addr: "10.0.0.10:5432",
+		Epoch: 1, TTLSec: 30, UpdatedAt: now, ExpiresAt: now.Add(30 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("seed lease: %v", err)
+	}
+
+	// sql-1 boots as a hot standby (inRecovery=true, readOnly=true).
+	pg1 := newMockSQL(true, "0/5000000")
+	proc1 := &mockProcessController{running: true}
+	cfg1 := baseTestConfig("sql-1", "10.0.0.11:5432")
+	cfg1.Takeover = true
+	sup1, err := NewSupervisor(cfg1, store, pg1, proc1, SupervisorOptions{
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewSupervisor standby: %v", err)
+	}
+
+	// Multiple standby reconciliation ticks must NEVER issue write DDL or fail on read-only mode.
+	for i := range 3 {
+		if err := sup1.ReconcileOnce(ctx); err != nil {
+			t.Fatalf("standby tick %d failed: %v", i, err)
+		}
+		st := sup1.Status()
+		if st.Role != RoleStandby || st.WriteAuthorized {
+			t.Fatalf("tick %d: expected read-only standby, got %+v", i, st)
+		}
+	}
+	pg1.mu.Lock()
+	for _, q := range pg1.execLog {
+		upper := strings.ToUpper(q)
+		if strings.Contains(upper, "CREATE TABLE") || strings.Contains(upper, "ALTER SYSTEM") {
+			pg1.mu.Unlock()
+			t.Fatalf("standby executed write DDL while in recovery: %s", q)
+		}
+	}
+	pg1.mu.Unlock()
+
+	// Lease expires -> sql-1 wins Quasar CAS takeover, promotes, lifts read-only, and ensures fence schema.
+	now = now.Add(40 * time.Second)
+	if err := sup1.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("standby promotion failed: %v", err)
+	}
+	st := sup1.Status()
+	if st.Role != RolePrimary || !st.WriteAuthorized || st.Epoch != 2 {
+		t.Fatalf("expected promoted writable primary epoch 2, got %+v", st)
+	}
+	if proc1.promoteCalls != 1 {
+		t.Fatalf("expected 1 promote call, got %d", proc1.promoteCalls)
+	}
+	pg1.mu.Lock()
+	defer pg1.mu.Unlock()
+	if pg1.readOnly || !pg1.fenceTableCreated || pg1.fenceEpoch != 2 {
+		t.Fatalf("expected writable promoted primary with fence epoch 2, ro=%v created=%v epoch=%d",
+			pg1.readOnly, pg1.fenceTableCreated, pg1.fenceEpoch)
+	}
+}

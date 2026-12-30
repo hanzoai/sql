@@ -207,4 +207,49 @@ static inline bool zap_is_native_sql_op(uint16_t type) {
     return type >= ZAP_OP_SQL_QUERY && type <= ZAP_OP_SQL_PING;
 }
 
+/*
+ * Pure write-eligibility and DDL-deferral predicates shared by zap_listener.c,
+ * zap_spi.c, zap_kv.c, and standalone C unit tests (test_standby.c).
+ */
+static inline bool zap_standby_is_fenced(bool default_ro,
+                                         const char *default_ro_reset,
+                                         const char *sync_standby_names) {
+    if (default_ro)
+        return true;
+    if (default_ro_reset != NULL && strcmp(default_ro_reset, "on") == 0)
+        return true;
+    if (sync_standby_names != NULL && strstr(sync_standby_names, "hanzo_fenced") != NULL)
+        return true;
+    return false;
+}
+
+static inline bool zap_standby_can_write(bool in_recovery,
+                                         bool in_tx,
+                                         bool xact_ro,
+                                         bool default_ro,
+                                         const char *default_ro_reset,
+                                         const char *sync_standby_names) {
+    if (in_recovery)
+        return false;
+    if (zap_standby_is_fenced(default_ro, default_ro_reset, sync_standby_names))
+        return false;
+    if (in_tx && xact_ro)
+        return false;
+    return true;
+}
+
+static inline bool zap_standby_should_ensure_tables(bool legacy_json_allowed,
+                                                    bool already_ensured,
+                                                    bool in_recovery,
+                                                    bool in_tx,
+                                                    bool xact_ro,
+                                                    bool default_ro,
+                                                    const char *default_ro_reset,
+                                                    const char *sync_standby_names) {
+    if (!legacy_json_allowed || already_ensured)
+        return false;
+    return zap_standby_can_write(in_recovery, in_tx, xact_ro,
+                                 default_ro, default_ro_reset, sync_standby_names);
+}
+
 #endif /* ZAP_PROTOCOL_H */

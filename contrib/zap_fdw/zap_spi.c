@@ -21,6 +21,8 @@
 #include "utils/memutils.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "access/xact.h"
+#include "access/xlog.h"
 #include "zap_protocol.h"
 
 char *zap_sql_query(const char *body, int body_len, uint32_t *status);
@@ -34,7 +36,7 @@ void zap_bin_sql_exec(const char *sql, uint32_t sql_len,
                       const uint8_t *args_buf, uint32_t args_len, uint32_t nargs,
                       const char *search_path, bool read_only,
                       uint32_t *status, uint64_t *affected_out, StringInfo err_out);
-void zap_ensure_tables(void);
+bool zap_ensure_tables(void);
 void zap_append_json_string(StringInfo buf, const char *s);
 
 /* ---- minimal JSON reader for {"sql": "...", "args": ["...", ...]} ---- */
@@ -814,9 +816,13 @@ zap_bin_sql_exec(const char *sql, uint32_t sql_len,
  * data to jsonb, the two timestamps to timestamptz. An empty value, the old
  * columns' default, becomes an empty document or the epoch.
  */
-void
+bool
 zap_ensure_tables(void)
 {
+    if (!zap_standby_can_write(RecoveryInProgress(), IsTransactionState(),
+                               XactReadOnly, DefaultXactReadOnly, NULL, NULL))
+        return false;
+
     SPI_connect();
     SPI_execute("SELECT pg_advisory_xact_lock(491900001)", false, 0);
     SPI_execute(
@@ -853,4 +859,5 @@ zap_ensure_tables(void)
         "created_at timestamptz NOT NULL DEFAULT now(), "
         "updated_at timestamptz NOT NULL DEFAULT now())", false, 0);
     SPI_finish();
+    return true;
 }

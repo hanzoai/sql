@@ -17,7 +17,9 @@
  *     /etc/hanzo/pq-zap-tls/{tls.crt,tls.key,ca.crt} exists.
  *   - Rejects raw HTTP/1.x requests immediately.
  *
- * Two pools of workers serve the listener (starting after recovery finishes):
+ * Two pools of workers serve the listener (starting at consistent state so
+ * hot standbys serve read-only queries and liveness pings while deferring any
+ * DDL/writes until promoted to a writable primary):
  *   statement workers (zap.workers) terminate Pure-PQ mTLS 1.3, multiplex
  *   connections, run single-statement transactions, and bridge multi-statement
  *   transactions (/begin or ZAP_OP_SQL_BEGIN) to transaction workers over an
@@ -130,7 +132,7 @@ extern void  zap_bin_sql_exec(const char *sql, uint32_t sql_len,
                               const uint8_t *args_buf, uint32_t args_len, uint32_t nargs,
                               const char *search_path, bool read_only,
                               uint32_t *status, uint64_t *affected_out, StringInfo err_out);
-extern void  zap_ensure_tables(void);
+extern bool  zap_ensure_tables(void);
 static void  zap_check_worker_role(void);
 extern void  zap_append_json_string(StringInfo buf, const char *s);
 extern char *zap_kv_get(const char *key);
@@ -962,6 +964,91 @@ zap_reload(void)
 }
 
 static bool zap_wrote = false;
+static bool zap_tables_ensured = false;
+
+static bool
+zap_is_read_only_config(void)
+{
+    const char *ro = GetConfigOptionResetString("default_transaction_read_only");
+    return DefaultXactReadOnly || (ro != NULL && strcmp(ro, "on") == 0);
+}
+
+static bool
+zap_is_fenced(void)
+{
+    return zap_standby_is_fenced(DefaultXactReadOnly,
+                                 GetConfigOptionResetString("default_transaction_read_only"),
+                                 SyncRepStandbyNames);
+}
+
+static bool
+zap_can_write(void)
+{
+    return zap_standby_can_write(RecoveryInProgress(),
+                                 IsTransactionState(),
+                                 XactReadOnly,
+                                 DefaultXactReadOnly,
+                                 GetConfigOptionResetString("default_transaction_read_only"),
+                                 SyncRepStandbyNames);
+}
+
+/*
+ * Provision legacy _entities/_zap_kv tables in a dedicated transaction when
+ * legacy JSON is enabled and this server is writable. Skipped on hot standbys
+ * (RecoveryInProgress()) and fenced/read-only nodes; lazily runs on the first
+ * writable transaction after standby-to-primary promotion or unfencing.
+ */
+static void
+zap_try_ensure_tables(void)
+{
+    MemoryContext saved_ctx = CurrentMemoryContext;
+    volatile bool ensured = false;
+    volatile bool deferred = false;
+
+    zap_reload();
+    if (!zap_standby_should_ensure_tables(zap_legacy_json_allowed(),
+                                          zap_tables_ensured,
+                                          RecoveryInProgress(),
+                                          IsTransactionState(),
+                                          XactReadOnly,
+                                          DefaultXactReadOnly,
+                                          GetConfigOptionResetString("default_transaction_read_only"),
+                                          SyncRepStandbyNames))
+        return;
+
+    PG_TRY();
+    {
+        SetCurrentStatementStartTimestamp();
+        StartTransactionCommand();
+        PushActiveSnapshot(GetTransactionSnapshot());
+        if (zap_can_write())
+            ensured = zap_ensure_tables();
+        PopActiveSnapshot();
+        CommitTransactionCommand();
+    }
+    PG_CATCH();
+    {
+        int ecode;
+
+        MemoryContextSwitchTo(saved_ctx);
+        ecode = geterrcode();
+        if (ecode == ERRCODE_READ_ONLY_SQL_TRANSACTION)
+        {
+            FlushErrorState();
+            AbortCurrentTransaction();
+            deferred = true;
+        }
+        else
+            PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    MemoryContextSwitchTo(saved_ctx);
+    if (deferred)
+        elog(LOG, "zap: deferred _entities/_zap_kv table provisioning (read-only/fenced)");
+    else if (ensured)
+        zap_tables_ensured = true;
+}
 
 static void
 zap_precommit(XactEvent event, void *arg)
@@ -974,8 +1061,7 @@ zap_precommit(XactEvent event, void *arg)
     if (synchronous_commit < SYNCHRONOUS_COMMIT_REMOTE_FLUSH)
         SetConfigOption("synchronous_commit", "on", PGC_USERSET, PGC_S_SESSION);
     zap_reload();
-    if (strcmp(GetConfigOptionResetString("default_transaction_read_only"), "on") == 0 ||
-        (SyncRepStandbyNames && strstr(SyncRepStandbyNames, "hanzo_fenced")))
+    if (RecoveryInProgress() || zap_is_fenced())
         ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
                         errmsg("zap: this server is fenced")));
 }
@@ -991,7 +1077,7 @@ zap_commit(void)
     if (!zap_wrote)
         return true;
     zap_reload();
-    if (strcmp(GetConfigOptionResetString("default_transaction_read_only"), "on") == 0)
+    if (RecoveryInProgress() || zap_is_read_only_config())
     {
         ereport(WARNING,
                 (errmsg("zap: demoted during a commit; closing the connection without a reply")));
@@ -1021,6 +1107,15 @@ zap_start(void)
                     PGC_SUSET, PGC_S_SESSION);
     SetConfigOption("role", "none", PGC_SUSET, PGC_S_SESSION);
     CommitTransactionCommand();
+    if (zap_standby_should_ensure_tables(zap_legacy_json_allowed(),
+                                         zap_tables_ensured,
+                                         RecoveryInProgress(),
+                                         false,
+                                         false,
+                                         DefaultXactReadOnly,
+                                         GetConfigOptionResetString("default_transaction_read_only"),
+                                         SyncRepStandbyNames))
+        zap_try_ensure_tables();
     StartTransactionCommand();
 }
 
@@ -1556,10 +1651,17 @@ zap_worker_init(void)
     StartTransactionCommand();
     PushActiveSnapshot(GetTransactionSnapshot());
 	zap_check_worker_role();
-	if (zap_legacy_json_allowed())
-		zap_ensure_tables();
     PopActiveSnapshot();
     CommitTransactionCommand();
+
+    if (zap_legacy_json_allowed())
+    {
+        if (zap_can_write())
+            zap_try_ensure_tables();
+        else
+            elog(LOG, "zap: deferring _entities/_zap_kv table provisioning (%s)",
+                 RecoveryInProgress() ? "recovery in progress" : "read-only/fenced");
+    }
 }
 
 static int
@@ -2123,7 +2225,7 @@ _PG_init(void)
 
         memset(&worker, 0, sizeof(worker));
         worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
-        worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
+        worker.bgw_start_time = BgWorkerStart_ConsistentState;
         worker.bgw_restart_time = 5;
         snprintf(worker.bgw_library_name, BGW_MAXLEN, "zap_fdw");
         snprintf(worker.bgw_function_name, BGW_MAXLEN, "zap_worker_main");

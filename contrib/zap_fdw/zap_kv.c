@@ -6,16 +6,23 @@
  */
 #include "postgres.h"
 #include "fmgr.h"
+#include "access/xact.h"
+#include "access/xlog.h"
 #include "executor/spi.h"
 #include "utils/builtins.h"
 #include "lib/stringinfo.h"
+#include "zap_protocol.h"
 
 /*
- * Ensure the _zap_kv table exists.
+ * Ensure the _zap_kv table exists. Skips DDL during recovery or read-only mode.
  */
-void
+bool
 zap_kv_ensure_table(void)
 {
+    if (!zap_standby_can_write(RecoveryInProgress(), IsTransactionState(),
+                               XactReadOnly, DefaultXactReadOnly, NULL, NULL))
+        return false;
+
     SPI_connect();
     SPI_execute(
         "CREATE TABLE IF NOT EXISTS _zap_kv ("
@@ -31,6 +38,7 @@ zap_kv_ensure_table(void)
         "CREATE INDEX IF NOT EXISTS _zap_kv_kind_idx ON _zap_kv(kind) WHERE deleted = false",
         false, 0);
     SPI_finish();
+    return true;
 }
 
 /*
@@ -79,6 +87,11 @@ zap_kv_set(const char *key, const char *value, const char *kind)
 {
     int ret;
 
+    if (RecoveryInProgress() || XactReadOnly)
+        ereport(ERROR,
+                (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
+                 errmsg("cannot execute KV write in a read-only transaction")));
+
     SPI_connect();
 
     {
@@ -110,6 +123,11 @@ char *
 zap_kv_del(const char *key)
 {
     int ret;
+
+    if (RecoveryInProgress() || XactReadOnly)
+        ereport(ERROR,
+                (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
+                 errmsg("cannot execute KV delete in a read-only transaction")));
 
     SPI_connect();
 
