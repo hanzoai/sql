@@ -9,22 +9,22 @@
  * IDENTIFICATION
  *	  contrib/zap_tam/zap_tuple.h
  *
- * Key Layout (25 bytes, sort-preserving big-endian; matches lux-rs/zapdb SqlTupleKey):
+ * Key Layout (25 bytes, sort-preserving big-endian; matches ZapDB SqlTupleKey):
  *   byte  0      : keyspace tag 0x02 (ZAP_KEY_TAG_SQL_TUPLE)
  *   bytes 1..4   : db_oid   (uint32 BE)
  *   bytes 5..8   : rel_oid  (uint32 BE, RelFileLocator.relNumber)
  *   bytes 9..16  : tid      (uint64 BE: (blkno << 16) | offnum)
  *   bytes 17..24 : inv_xid  (uint64 BE: ~xmin_u64, newest version sorts first)
  *
- * Value Layout ("ZPT2", 100% little-endian, ARM64 <-> x86_64 byte-identical):
- *   bytes 0..3   : magic "ZPT2"
- *   bytes 4..5   : version  (uint16 LE, currently 1)
- *   bytes 6..7   : flags    (uint16 LE, ZAP_TUPLE_FLAG_*)
- *   bytes 8..15  : xmin     (uint64 LE, FullTransactionId value)
- *   bytes 16..23 : xmax     (uint64 LE, FullTransactionId value, 0 = live)
- *   bytes 24..25 : natts    (uint16 LE, column count at write time)
- *   bytes 26..27 : reserved (uint16 LE, 0)
- *   bytes 28..   : null bitmap of length (natts + 7) / 8 (bit i = 1 => NULL)
+ * Value Layout ("ZPT2" v2, 100% little-endian, ARM64 <-> x86_64 byte-identical):
+ *   bytes  0..3  : magic     "ZPT2"
+ *   bytes  4..5  : version   (uint16 LE, currently 2; reader also decodes v1)
+ *   bytes  6..7  : natts     (uint16 LE, column count at write time)
+ *   bytes  8..15 : xmin_xid  (uint64 LE, FullTransactionId value)
+ *   bytes 16..23 : xmax_xid  (uint64 LE, FullTransactionId value, 0 = live)
+ *   bytes 24..27 : infomask  (uint32 LE, ZAP_TUPLE_FLAG_* / hint bits)
+ *   bytes 28..31 : tuple_len (uint32 LE, exact byte length of ZPT2 payload)
+ *   bytes 32..   : null bitmap of length (natts + 7) / 8 (bit i = 1 => NULL)
  *   following    : canonical LE column values (byval 1/2/4/8B scalars in LE,
  *                  varlena as u32 LE length + raw uncompressed payload inline
  *                  with ZERO TOAST tables, cstring as u32 LE len + NUL bytes,
@@ -39,7 +39,7 @@
 #include "executor/tuptable.h"
 #include "storage/itemptr.h"
 
-/* Keyspace tags matching lux-rs/zapdb */
+/* Keyspace tags matching ZapDB SQL storage plane */
 #define ZAP_KEY_TAG_REL_META		((uint8) 0x01)
 #define ZAP_KEY_TAG_SQL_TUPLE		((uint8) 0x02)
 
@@ -51,7 +51,7 @@
 /*
  * Logical tuples per synthetic block for ItemPointer mapping.
  * Must remain <= MaxHeapTuplesPerPage (291 for 8 KiB BLCKSZ) so that
- * TIDBitmap, B-tree, and TABLESAMPLE offsets are always valid.
+ * TIDBitmap, B-tree, GIN, BRIN, and TABLESAMPLE offsets are always valid.
  */
 #define ZAP_TUPLES_PER_BLOCK		256
 
@@ -60,26 +60,39 @@
 #define ZAP_TUPLE_MAGIC_1			((uint8) 'P')
 #define ZAP_TUPLE_MAGIC_2			((uint8) 'T')
 #define ZAP_TUPLE_MAGIC_3			((uint8) '2')
-#define ZAP_TUPLE_VERSION			((uint16) 1)
+#define ZAP_TUPLE_VERSION_V1		((uint16) 1)
+#define ZAP_TUPLE_VERSION			((uint16) 2)
 
-/* 24-byte MVCC prefix + 4-byte column count/reserved descriptor */
-#define ZAP_TUPLE_MVCC_HDR_SIZE		24
-#define ZAP_TUPLE_HDR_SIZE			28
+/* Stage 1 v1 header (28 bytes) and Stage 2 v2 header (32 bytes, 8B-aligned) */
+#define ZAP_TUPLE_HDR_SIZE_V1		28
+#define ZAP_TUPLE_HDR_SIZE			32
 
-/* Tuple header flags */
-#define ZAP_TUPLE_FLAG_DELETED		((uint16) 0x0001)
-#define ZAP_TUPLE_FLAG_UPDATED		((uint16) 0x0002)
-#define ZAP_TUPLE_FLAG_SPECULATIVE	((uint16) 0x0004)
-#define ZAP_TUPLE_FLAG_FROZEN		((uint16) 0x0008)
+/* Tuple header infomask bits (uint32 LE: state + MVCC commit/abort hints) */
+#define ZAP_TUPLE_FLAG_DELETED			((uint32) 0x00000001U)
+#define ZAP_TUPLE_FLAG_UPDATED			((uint32) 0x00000002U)
+#define ZAP_TUPLE_FLAG_SPECULATIVE		((uint32) 0x00000004U)
+#define ZAP_TUPLE_FLAG_FROZEN			((uint32) 0x00000008U)
+
+#define ZAP_TUPLE_INFOMASK_XMIN_COMMITTED	((uint32) 0x00000100U)
+#define ZAP_TUPLE_INFOMASK_XMIN_ABORTED		((uint32) 0x00000200U)
+#define ZAP_TUPLE_INFOMASK_XMAX_COMMITTED	((uint32) 0x00000400U)
+#define ZAP_TUPLE_INFOMASK_XMAX_ABORTED		((uint32) 0x00000800U)
+#define ZAP_TUPLE_INFOMASK_XMAX_LOCK_ONLY	((uint32) 0x00001000U)
+
+#define ZAP_TUPLE_INFOMASK_XMAX_BITS \
+	(ZAP_TUPLE_FLAG_DELETED | ZAP_TUPLE_FLAG_UPDATED | \
+	 ZAP_TUPLE_INFOMASK_XMAX_COMMITTED | ZAP_TUPLE_INFOMASK_XMAX_ABORTED | \
+	 ZAP_TUPLE_INFOMASK_XMAX_LOCK_ONLY)
 
 typedef struct ZapTupleHeader
 {
 	uint16		version;
-	uint16		flags;
-	uint64		xmin;
-	uint64		xmax;
 	uint16		natts;
-	uint16		reserved;
+	uint64		xmin_xid;
+	uint64		xmax_xid;
+	uint32		infomask;
+	uint32		tuple_len;
+	uint16		hdr_size;		/* 32 for v2, 28 for legacy v1 */
 } ZapTupleHeader;
 
 /* Explicit endian-independent byte encoding helpers */
@@ -239,9 +252,9 @@ extern bool zap_prefix_upper_bound(const uint8 *prefix, Size len, uint8 *out);
 extern bool zap_tuple_read_header(const uint8 *buf, Size len,
 								  ZapTupleHeader *hdr);
 extern void zap_tuple_patch_header(uint8 *buf, Size len,
-								   uint16 flags, uint64 xmax);
+								   uint32 infomask, uint64 xmax_xid);
 extern void zap_tuple_encode(TupleDesc tupdesc, TupleTableSlot *slot,
-							 uint64 xmin, uint64 xmax, uint16 flags,
+							 uint64 xmin_xid, uint64 xmax_xid, uint32 infomask,
 							 uint8 **out_buf, Size *out_len);
 extern void zap_tuple_decode_slot(TupleDesc tupdesc,
 								  const uint8 *buf, Size len,

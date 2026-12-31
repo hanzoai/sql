@@ -1,13 +1,14 @@
 /*-------------------------------------------------------------------------
  *
  * zap_tam.c
- *	  Hanzo SQL native ZapDB Table Access Method (USING zapdb).
+ *	  Hanzo SQL native ZapDB Table Access Method (USING zapdb) — Stage 2.
  *
- *    Provides cross-architecture portable little-endian "ZPT2" binary tuple
- *    storage (ARM64 <-> x86_64 byte-identical, ZERO TOAST tables, inline
- *    multi-MiB varlenas, MVCC visibility, Quasar ZAP binary replication
- *    commit hook) backed by lux-rs/zapdb via zapdb.h (-DHAVE_LIBZAPDB) or
- *    the embedded portable "ZPT2" local store fallback.
+ *    Provides cross-architecture portable little-endian "ZPT2" v2 binary
+ *    tuple storage (ARM64 <-> x86_64 byte-identical, ZERO TOAST tables,
+ *    inline multi-MiB varlenas, full PG19 MVCC snapshot visibility with
+ *    xmin_xid/xmax_xid/infomask/tuple_len, 64-row batched ZAP1 306 SCAN
+ *    prefetch over /run/hanzo/zapdb.sock, real secondary index point fetch
+ *    for B-tree/GIN/BRIN, and Quasar ZAP binary replication commit hook).
  *
  * Copyright (c) 2026, Hanzo AI, Inc.
  *
@@ -44,8 +45,7 @@
 #include "utils/snapmgr.h"
 #include "utils/tuplesort.h"
 
-#include "zap_store.h"
-#include "zap_tuple.h"
+#include "zap_tam.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "zap_tam",
@@ -62,9 +62,10 @@ PG_FUNCTION_INFO_V1(zap_tam_handler);
 /*
  * zap_tam.endpoint:
  *   Target ZapDB storage plane endpoint. Accepts:
- *     - "" (default): unix:///run/hanzo/zapdb.sock when HAVE_LIBZAPDB and
- *       the socket exists, else <DataDir>/pg_zapdb for standalone/regress.
+ *     - "" (default): unix:///run/hanzo/zapdb.sock when the live UDS socket
+ *       exists, else <DataDir>/pg_zapdb for standalone/regress runs.
  *     - "unix:///run/hanzo/zapdb.sock": node-local shared ZapDB over UDS
+ *       speaking ZAP\0 / ZAP1 binary protocol (64-row batched 306 SCAN).
  *     - "zap+pq://127.0.0.1:9182": Pure-PQ ZAP network endpoint
  *     - "/path/to/dir": local embedded ZapDB directory
  */
@@ -72,12 +73,13 @@ static char *zap_tam_endpoint = NULL;
 static bool zap_tam_quasar_replication = true;
 
 /* ------------------------------------------------------------------------
- * Backend-local intra-transaction CommandId tracking (MVCC Halloween guard)
+ * Backend-local intra-transaction CommandId tracking (MVCC Halloween guard
+ * and subtransaction rollback cleanup)
  *
  * cmin/cmax are only consulted within the originating transaction before
  * commit/abort. Keeping them in a backend-local table keeps the on-disk
  * "ZPT2" format 100% canonical while preserving exact PostgreSQL intra-xact
- * command visibility semantics.
+ * command visibility and SAVEPOINT rollback semantics.
  * ------------------------------------------------------------------------
  */
 
@@ -87,6 +89,7 @@ typedef struct ZapCidEntry
 	Oid			rel_oid;
 	uint64		tid_u64;
 	TransactionId xid;
+	SubTransactionId subxid;
 	CommandId	cmin;
 	CommandId	cmax;
 	bool		has_cmin;
@@ -117,7 +120,7 @@ zap_cid_find(Oid db_oid, Oid rel_oid, uint64 tid_u64, TransactionId xid)
 
 static void
 zap_cid_record(Oid db_oid, Oid rel_oid, uint64 tid_u64, TransactionId xid,
-			   CommandId cid, bool is_cmax)
+			   SubTransactionId subxid, CommandId cid, bool is_cmax)
 {
 	ZapCidEntry *entry;
 
@@ -143,6 +146,7 @@ zap_cid_record(Oid db_oid, Oid rel_oid, uint64 tid_u64, TransactionId xid,
 		entry->rel_oid = rel_oid;
 		entry->tid_u64 = tid_u64;
 		entry->xid = xid;
+		entry->subxid = subxid;
 	}
 
 	if (is_cmax)
@@ -203,79 +207,105 @@ zap_tam_xact_callback(XactEvent event, void *arg)
 	}
 }
 
+static void
+zap_tam_subxact_callback(SubXactEvent event,
+						 SubTransactionId mySubid,
+						 SubTransactionId parentSubid,
+						 void *arg)
+{
+	Size		i;
+	Size		kept;
+
+	(void) arg;
+
+	switch (event)
+	{
+		case SUBXACT_EVENT_ABORT_SUB:
+			kept = 0;
+			for (i = 0; i < zap_cid_count; i++)
+			{
+				if (zap_cid_entries[i].subxid != mySubid)
+				{
+					if (kept != i)
+						zap_cid_entries[kept] = zap_cid_entries[i];
+					kept++;
+				}
+			}
+			zap_cid_count = kept;
+			break;
+
+		case SUBXACT_EVENT_COMMIT_SUB:
+			for (i = 0; i < zap_cid_count; i++)
+			{
+				if (zap_cid_entries[i].subxid == mySubid)
+					zap_cid_entries[i].subxid = parentSubid;
+			}
+			break;
+
+		default:
+			break;
+	}
+}
+
 /* ------------------------------------------------------------------------
- * Scan / IndexFetch / Parallel state structs
+ * Stage 2: Full PG19 MVCC Snapshot Visibility on Cross-Arch LE "ZPT2"
  * ------------------------------------------------------------------------
  */
 
-typedef struct ZapTableScanDescData
-{
-	TableScanDescData rs_base;
-	ZapStoreIter *iter;
-	bool		parallel_skip;
-	bool		tidrange_active;
-	uint64		min_tid_u64;
-	uint64		max_tid_u64;
-	/* ANALYZE state */
-	bool		analyze_started;
-	/* Bitmap scan state */
-	BlockNumber bm_blockno;
-	OffsetNumber bm_offsets[TBM_MAX_TUPLES_PER_PAGE];
-	int			bm_noffsets;
-	int			bm_cindex;
-	bool		bm_lossy;
-	bool		bm_recheck;
-	bool		bm_has_block;
-	/* TABLESAMPLE state */
-	BlockNumber sample_nblocks;
-	BlockNumber sample_cblock;
-	bool		sample_inited;
-} ZapTableScanDescData;
-
-typedef struct ZapTableScanDescData *ZapTableScanDesc;
-
-typedef struct ZapParallelTableScanDescData
-{
-	ParallelTableScanDescData base;
-	pg_atomic_uint32 claimed;
-} ZapParallelTableScanDescData;
-
-typedef struct ZapParallelTableScanDescData *ZapParallelTableScanDesc;
-
-typedef struct ZapIndexFetchData
-{
-	IndexFetchTableData base;
-} ZapIndexFetchData;
-
-/* ------------------------------------------------------------------------
- * MVCC visibility & ScanKey helpers
- * ------------------------------------------------------------------------
- */
-
-static bool
-zap_tuple_visible(Oid db_oid, Oid rel_oid, uint64 tid_u64,
-				  const ZapTupleHeader *hdr, Snapshot snapshot)
+bool
+zap_tuple_satisfies_snapshot(Snapshot snapshot,
+							 Oid db_oid, Oid rel_oid, uint64 tid_u64,
+							 const ZapTupleHeader *hdr,
+							 uint32 *hint_mask_out)
 {
 	TransactionId xmin;
 	TransactionId xmax;
+	uint32		infomask;
 	bool		xmin_frozen;
+	bool		xmin_committed;
+	bool		xmin_aborted;
+	bool		xmax_valid;
+	bool		xmax_committed;
+
+	if (hint_mask_out != NULL)
+		*hint_mask_out = 0;
 
 	if (snapshot == NULL)
 		return true;
 
-	xmin = (TransactionId) (hdr->xmin & 0xFFFFFFFFULL);
-	xmax = (TransactionId) (hdr->xmax & 0xFFFFFFFFULL);
-	xmin_frozen = ((hdr->flags & ZAP_TUPLE_FLAG_FROZEN) != 0) ||
+	infomask = hdr->infomask;
+	xmin = (TransactionId) (hdr->xmin_xid & 0xFFFFFFFFULL);
+	xmax = (TransactionId) (hdr->xmax_xid & 0xFFFFFFFFULL);
+
+	xmin_frozen = ((infomask & ZAP_TUPLE_FLAG_FROZEN) != 0) ||
 		TransactionIdEquals(xmin, FrozenTransactionId) ||
 		TransactionIdEquals(xmin, BootstrapTransactionId);
+	xmin_committed = xmin_frozen ||
+		((infomask & ZAP_TUPLE_INFOMASK_XMIN_COMMITTED) != 0);
+	xmin_aborted = ((infomask & ZAP_TUPLE_INFOMASK_XMIN_ABORTED) != 0);
+
+	xmax_valid = TransactionIdIsValid(xmax) &&
+		((infomask & ZAP_TUPLE_INFOMASK_XMAX_ABORTED) == 0) &&
+		((infomask & ZAP_TUPLE_INFOMASK_XMAX_LOCK_ONLY) == 0);
+	xmax_committed = xmax_valid &&
+		((infomask & ZAP_TUPLE_INFOMASK_XMAX_COMMITTED) != 0);
 
 	switch (snapshot->snapshot_type)
 	{
 		case SNAPSHOT_ANY:
-			if ((hdr->flags & ZAP_TUPLE_FLAG_SPECULATIVE) != 0 &&
-				!TransactionIdIsCurrentTransactionId(xmin) &&
-				!TransactionIdDidCommit(xmin))
-				return false;
+			if ((infomask & ZAP_TUPLE_FLAG_SPECULATIVE) != 0 &&
+				!xmin_committed)
+			{
+				if (xmin_aborted || !TransactionIdIsValid(xmin))
+					return false;
+				if (!TransactionIdIsCurrentTransactionId(xmin))
+				{
+					if (TransactionIdIsInProgress(xmin))
+						return false;
+					if (!TransactionIdDidCommit(xmin))
+						return false;
+				}
+			}
 			return true;
 
 		case SNAPSHOT_TOAST:
@@ -284,9 +314,9 @@ zap_tuple_visible(Oid db_oid, Oid rel_oid, uint64 tid_u64,
 		case SNAPSHOT_MVCC:
 		case SNAPSHOT_HISTORIC_MVCC:
 			/* Step 1: check creator xmin */
-			if (!xmin_frozen)
+			if (!xmin_committed)
 			{
-				if (!TransactionIdIsValid(xmin))
+				if (xmin_aborted || !TransactionIdIsValid(xmin))
 					return false;
 
 				if (TransactionIdIsCurrentTransactionId(xmin))
@@ -294,99 +324,193 @@ zap_tuple_visible(Oid db_oid, Oid rel_oid, uint64 tid_u64,
 					ZapCidEntry *ce = zap_cid_find(db_oid, rel_oid, tid_u64, xmin);
 
 					if (ce != NULL && ce->has_cmin && ce->cmin >= snapshot->curcid)
-						return false;
+						return false;	/* inserted by current or later command */
+
+					if (!xmax_valid)
+						return true;
+
+					if (!TransactionIdIsCurrentTransactionId(xmax))
+					{
+						/* deleting subtransaction aborted */
+						if (hint_mask_out != NULL)
+							*hint_mask_out |= ZAP_TUPLE_INFOMASK_XMAX_ABORTED;
+						return true;
+					}
+
+					ce = zap_cid_find(db_oid, rel_oid, tid_u64, xmax);
+					if (ce != NULL && ce->has_cmax && ce->cmax >= snapshot->curcid)
+						return true;	/* deleted by current or later command */
+					return false;		/* deleted by earlier command */
 				}
 				else if (XidInMVCCSnapshot(xmin, snapshot))
 				{
 					return false;
 				}
-				else if (!TransactionIdDidCommit(xmin))
+				else if (TransactionIdDidCommit(xmin))
 				{
+					if (hint_mask_out != NULL)
+						*hint_mask_out |= ZAP_TUPLE_INFOMASK_XMIN_COMMITTED;
+				}
+				else
+				{
+					/* aborted or crashed insert */
+					if (hint_mask_out != NULL)
+						*hint_mask_out |= ZAP_TUPLE_INFOMASK_XMIN_ABORTED;
 					return false;
 				}
 			}
+			else
+			{
+				/* xmin committed, but verify it committed before our snapshot */
+				if (!xmin_frozen && XidInMVCCSnapshot(xmin, snapshot))
+					return false;
+			}
 
 			/* Step 2: check deleter/updater xmax */
-			if (!TransactionIdIsValid(xmax))
+			if (!xmax_valid)
 				return true;
 
-			if (TransactionIdIsCurrentTransactionId(xmax))
+			if (!xmax_committed)
 			{
-				ZapCidEntry *ce = zap_cid_find(db_oid, rel_oid, tid_u64, xmax);
+				if (TransactionIdIsCurrentTransactionId(xmax))
+				{
+					ZapCidEntry *ce = zap_cid_find(db_oid, rel_oid, tid_u64, xmax);
 
-				if (ce != NULL && ce->has_cmax && ce->cmax >= snapshot->curcid)
+					if (ce != NULL && ce->has_cmax && ce->cmax >= snapshot->curcid)
+						return true;
+					return false;
+				}
+
+				if (XidInMVCCSnapshot(xmax, snapshot))
+					return true;
+
+				if (!TransactionIdDidCommit(xmax))
+				{
+					if (hint_mask_out != NULL)
+						*hint_mask_out |= ZAP_TUPLE_INFOMASK_XMAX_ABORTED;
+					return true;
+				}
+
+				if (hint_mask_out != NULL)
+					*hint_mask_out |= ZAP_TUPLE_INFOMASK_XMAX_COMMITTED;
+				return false;
+			}
+			else
+			{
+				/* xmax committed, but verify it committed before our snapshot */
+				if (XidInMVCCSnapshot(xmax, snapshot))
 					return true;
 				return false;
 			}
 
-			if (XidInMVCCSnapshot(xmax, snapshot))
-				return true;
-
-			if (!TransactionIdDidCommit(xmax))
-				return true;
-
-			return false;
-
 		case SNAPSHOT_SELF:
-			if (!xmin_frozen)
+			/*
+			 * PG19 visibility rule: always check TransactionIdIsInProgress
+			 * BEFORE TransactionIdDidCommit for non-MVCC snapshots.
+			 */
+			if (!xmin_committed)
 			{
-				if (!TransactionIdIsValid(xmin))
+				if (xmin_aborted || !TransactionIdIsValid(xmin))
 					return false;
-				if (!TransactionIdIsCurrentTransactionId(xmin) &&
-					!TransactionIdDidCommit(xmin))
+
+				if (TransactionIdIsCurrentTransactionId(xmin))
+				{
+					if (!xmax_valid)
+						return true;
+					if (TransactionIdIsCurrentTransactionId(xmax))
+						return false;
+					return true;	/* deleting subtransaction aborted */
+				}
+				if (TransactionIdIsInProgress(xmin))
+					return false;
+				if (!TransactionIdDidCommit(xmin))
 					return false;
 			}
-			if (!TransactionIdIsValid(xmax))
+
+			if (!xmax_valid)
 				return true;
-			if (TransactionIdIsCurrentTransactionId(xmax) ||
-				TransactionIdDidCommit(xmax))
-				return false;
-			return true;
+
+			if (!xmax_committed)
+			{
+				if (TransactionIdIsCurrentTransactionId(xmax))
+					return false;
+				if (TransactionIdIsInProgress(xmax))
+					return true;
+				if (!TransactionIdDidCommit(xmax))
+					return true;
+			}
+			return false;
 
 		case SNAPSHOT_DIRTY:
 			snapshot->xmin = InvalidTransactionId;
 			snapshot->xmax = InvalidTransactionId;
 			snapshot->speculativeToken = 0;
 
-			if (!xmin_frozen)
+			if (!xmin_committed)
 			{
-				if (!TransactionIdIsValid(xmin))
+				if (xmin_aborted || !TransactionIdIsValid(xmin))
+					return false;
+
+				if (TransactionIdIsCurrentTransactionId(xmin))
+				{
+					if (!xmax_valid)
+						return true;
+					if (TransactionIdIsCurrentTransactionId(xmax))
+						return false;
+					return true;
+				}
+				if (TransactionIdIsInProgress(xmin))
+				{
+					snapshot->xmin = xmin;
+					return true;	/* in insertion by concurrent xact */
+				}
+				if (!TransactionIdDidCommit(xmin))
+					return false;
+			}
+
+			if (!xmax_valid)
+				return true;
+
+			if (!xmax_committed)
+			{
+				if (TransactionIdIsCurrentTransactionId(xmax))
+					return false;
+				if (TransactionIdIsInProgress(xmax))
+				{
+					snapshot->xmax = xmax;
+					return true;
+				}
+				if (!TransactionIdDidCommit(xmax))
+					return true;
+			}
+			return false;
+
+		case SNAPSHOT_NON_VACUUMABLE:
+			if (!xmin_committed)
+			{
+				if (xmin_aborted || !TransactionIdIsValid(xmin))
 					return false;
 				if (!TransactionIdIsCurrentTransactionId(xmin))
 				{
 					if (TransactionIdIsInProgress(xmin))
-						snapshot->xmin = xmin;
-					else if (!TransactionIdDidCommit(xmin))
+						return true;
+					if (!TransactionIdDidCommit(xmin))
 						return false;
 				}
 			}
 
-			if (!TransactionIdIsValid(xmax))
+			if (!xmax_valid)
 				return true;
-			if (TransactionIdIsCurrentTransactionId(xmax))
-				return false;
-			if (TransactionIdIsInProgress(xmax))
-			{
-				snapshot->xmax = xmax;
-				return true;
-			}
-			if (!TransactionIdDidCommit(xmax))
-				return true;
-			return false;
 
-		case SNAPSHOT_NON_VACUUMABLE:
-			if (!xmin_frozen)
+			if (!xmax_committed)
 			{
-				if (!TransactionIdIsValid(xmin))
-					return false;
-				if (!TransactionIdIsCurrentTransactionId(xmin) &&
-					!TransactionIdIsInProgress(xmin) &&
-					!TransactionIdDidCommit(xmin))
-					return false;
+				if (TransactionIdIsCurrentTransactionId(xmax) ||
+					TransactionIdIsInProgress(xmax) ||
+					!TransactionIdDidCommit(xmax))
+					return true;
 			}
-			if (TransactionIdIsValid(xmax) &&
-				TransactionIdDidCommit(xmax) &&
-				snapshot->vistest != NULL &&
+
+			if (snapshot->vistest != NULL &&
 				GlobalVisTestIsRemovableXid(snapshot->vistest, xmax, true))
 				return false;
 			return true;
@@ -399,30 +523,45 @@ static bool
 zap_tuple_is_dead_to_all(Oid db_oid, Oid rel_oid, const ZapTupleHeader *hdr,
 						 GlobalVisState *vistest)
 {
-	TransactionId xmin = (TransactionId) (hdr->xmin & 0xFFFFFFFFULL);
-	TransactionId xmax = (TransactionId) (hdr->xmax & 0xFFFFFFFFULL);
-	bool		xmin_frozen = ((hdr->flags & ZAP_TUPLE_FLAG_FROZEN) != 0) ||
+	TransactionId xmin = (TransactionId) (hdr->xmin_xid & 0xFFFFFFFFULL);
+	TransactionId xmax = (TransactionId) (hdr->xmax_xid & 0xFFFFFFFFULL);
+	uint32		infomask = hdr->infomask;
+	bool		xmin_frozen = ((infomask & ZAP_TUPLE_FLAG_FROZEN) != 0) ||
 		TransactionIdEquals(xmin, FrozenTransactionId) ||
 		TransactionIdEquals(xmin, BootstrapTransactionId);
+	bool		xmin_committed = xmin_frozen ||
+		((infomask & ZAP_TUPLE_INFOMASK_XMIN_COMMITTED) != 0);
+	bool		xmax_valid = TransactionIdIsValid(xmax) &&
+		((infomask & ZAP_TUPLE_INFOMASK_XMAX_ABORTED) == 0) &&
+		((infomask & ZAP_TUPLE_INFOMASK_XMAX_LOCK_ONLY) == 0);
 
 	(void) db_oid;
 	(void) rel_oid;
 
-	if (!xmin_frozen)
+	if (!xmin_committed)
 	{
-		if (!TransactionIdIsValid(xmin))
+		if ((infomask & ZAP_TUPLE_INFOMASK_XMIN_ABORTED) != 0 ||
+			!TransactionIdIsValid(xmin))
 			return true;
-		if (!TransactionIdIsCurrentTransactionId(xmin) &&
-			!TransactionIdIsInProgress(xmin) &&
-			!TransactionIdDidCommit(xmin))
+		if (TransactionIdIsCurrentTransactionId(xmin) ||
+			TransactionIdIsInProgress(xmin))
+			return false;
+		if (!TransactionIdDidCommit(xmin))
 			return true;
 	}
 
-	if (TransactionIdIsValid(xmax) &&
-		!TransactionIdIsCurrentTransactionId(xmax) &&
-		!TransactionIdIsInProgress(xmax) &&
-		TransactionIdDidCommit(xmax))
+	if (xmax_valid)
 	{
+		bool		xmax_committed = ((infomask & ZAP_TUPLE_INFOMASK_XMAX_COMMITTED) != 0);
+
+		if (!xmax_committed)
+		{
+			if (TransactionIdIsCurrentTransactionId(xmax) ||
+				TransactionIdIsInProgress(xmax))
+				return false;
+			if (!TransactionIdDidCommit(xmax))
+				return false;
+		}
 		if (vistest == NULL || GlobalVisTestIsRemovableXid(vistest, xmax, true))
 			return true;
 	}
@@ -460,9 +599,10 @@ zap_slot_key_test(TupleTableSlot *slot, int nkeys, ScanKey keys)
 }
 
 /*
- * Find the version of a specific TID matching `snapshot` (or newest live/raw
- * version when snapshot == SnapshotAny). Copies key and payload into caller's
- * buffers (*val_out is palloc'd in CurrentMemoryContext).
+ * Point-lookup a specific TID in keyspace 0x02 (25B SqlTupleKey
+ * 0x02 || db_oid || rel_oid || tid_be64 || inv_xid_be64) using a single
+ * bounded batch fetch and evaluate full MVCC visibility via
+ * zap_tuple_satisfies_snapshot.
  */
 static bool
 zap_fetch_tid_version(ZapStore *store, Oid db_oid, Oid rel_oid,
@@ -475,10 +615,9 @@ zap_fetch_tid_version(ZapStore *store, Oid db_oid, Oid rel_oid,
 	uint8		start_key[ZAP_TID_PREFIX_LEN];
 	uint8		end_key[ZAP_TID_PREFIX_LEN];
 	ZapStoreIter *it;
-	const uint8 *k;
-	Size		kl;
-	const uint8 *v;
-	Size		vl;
+	ZapScanEntry entries[ZAP_TID_FETCH_BATCH];
+	Size		got;
+	Size		i;
 	bool		saw_any = false;
 	bool		all_dead = true;
 
@@ -489,48 +628,55 @@ zap_fetch_tid_version(ZapStore *store, Oid db_oid, Oid rel_oid,
 							 start_key, sizeof(start_key),
 							 end_key, sizeof(end_key));
 
-	while (zap_store_iter_next(it, &k, &kl, &v, &vl))
+	while ((got = zap_store_scan_batch(it, false, entries, ZAP_TID_FETCH_BATCH)) > 0)
 	{
-		Oid			kdb;
-		Oid			krel;
-		uint64		ktid;
-		ZapTupleHeader hdr;
-
-		if (!zap_decode_tuple_key(k, kl, &kdb, &krel, &ktid, NULL))
-			continue;
-		if (kdb != db_oid || krel != rel_oid || ktid != tid_u64)
-			break;
-		if (!zap_tuple_read_header(v, vl, &hdr))
-			continue;
-
-		saw_any = true;
-		if (zap_tuple_visible(db_oid, rel_oid, tid_u64, &hdr, snapshot))
+		for (i = 0; i < got; i++)
 		{
-			if (key_out != NULL)
-				memcpy(key_out, k, ZAP_TUPLE_KEY_LEN);
-			if (hdr_out != NULL)
-				*hdr_out = hdr;
-			if (val_out != NULL)
+			Oid			kdb;
+			Oid			krel;
+			uint64		ktid;
+			ZapTupleHeader hdr;
+
+			if (!zap_decode_tuple_key(entries[i].key, entries[i].klen,
+									  &kdb, &krel, &ktid, NULL))
+				continue;
+			if (kdb != db_oid || krel != rel_oid || ktid != tid_u64)
+				goto done;
+			if (!zap_tuple_read_header(entries[i].val, entries[i].vlen, &hdr))
+				continue;
+
+			saw_any = true;
+			if (zap_tuple_satisfies_snapshot(snapshot, db_oid, rel_oid,
+											 tid_u64, &hdr, NULL))
 			{
-				uint8	   *copy = (uint8 *) palloc(vl > 0 ? vl : 1);
+				if (key_out != NULL)
+					memcpy(key_out, entries[i].key, ZAP_TUPLE_KEY_LEN);
+				if (hdr_out != NULL)
+					*hdr_out = hdr;
+				if (val_out != NULL)
+				{
+					uint8	   *copy = (uint8 *) palloc(entries[i].vlen > 0 ?
+														entries[i].vlen : 1);
 
-				if (vl > 0)
-					memcpy(copy, v, vl);
-				*val_out = copy;
+					if (entries[i].vlen > 0)
+						memcpy(copy, entries[i].val, entries[i].vlen);
+					*val_out = copy;
+				}
+				if (vlen_out != NULL)
+					*vlen_out = entries[i].vlen;
+				if (all_dead_out != NULL)
+					*all_dead_out = false;
+
+				zap_store_iter_close(it);
+				return true;
 			}
-			if (vlen_out != NULL)
-				*vlen_out = vl;
-			if (all_dead_out != NULL)
-				*all_dead_out = false;
 
-			zap_store_iter_close(it);
-			return true;
+			if (!zap_tuple_is_dead_to_all(db_oid, rel_oid, &hdr, NULL))
+				all_dead = false;
 		}
-
-		if (!zap_tuple_is_dead_to_all(db_oid, rel_oid, &hdr, NULL))
-			all_dead = false;
 	}
 
+done:
 	zap_store_iter_close(it);
 	if (all_dead_out != NULL)
 		*all_dead_out = saw_any ? all_dead : true;
@@ -550,9 +696,18 @@ zap_tam_slot_callbacks(Relation rel)
 }
 
 /* ------------------------------------------------------------------------
- * Table scan callbacks
+ * Table scan callbacks (64-row batched ZAP1 306 SCAN prefetch)
  * ------------------------------------------------------------------------
  */
+
+static inline void
+zap_tam_reset_scan_batch(ZapTableScanDesc zscan)
+{
+	zscan->batch.count = 0;
+	zscan->batch.pos = 0;
+	zscan->batch.eof = false;
+	zscan->batch_dir_set = false;
+}
 
 static void
 zap_tam_open_rel_iter(ZapTableScanDesc zscan)
@@ -571,6 +726,7 @@ zap_tam_open_rel_iter(ZapTableScanDesc zscan)
 		zap_store_iter_close(zscan->iter);
 		zscan->iter = NULL;
 	}
+	zap_tam_reset_scan_batch(zscan);
 
 	if (zscan->tidrange_active)
 	{
@@ -679,6 +835,7 @@ zap_tam_scan_rescan(TableScanDesc scan, ScanKeyData *key,
 	zscan->bm_noffsets = 0;
 	zscan->sample_inited = false;
 	zscan->sample_cblock = InvalidBlockNumber;
+	zap_tam_reset_scan_batch(zscan);
 
 	if (!zscan->parallel_skip &&
 		(scan->rs_flags & SO_TYPE_SEQSCAN) != 0)
@@ -687,6 +844,11 @@ zap_tam_scan_rescan(TableScanDesc scan, ScanKeyData *key,
 		zap_store_iter_rewind(zscan->iter);
 }
 
+/*
+ * Stage 2 sequential / TID-range scan using 64-row batched prefetch
+ * (zap_store_scan_batch(..., ZAP_TAM_SCAN_BATCH)) and full MVCC visibility
+ * via zap_tuple_satisfies_snapshot.
+ */
 static bool
 zap_tam_scan_getnextslot(TableScanDesc scan,
 						 ScanDirection direction,
@@ -696,10 +858,7 @@ zap_tam_scan_getnextslot(TableScanDesc scan,
 	Relation	rel = scan->rs_rd;
 	Oid			db_oid = rel->rd_locator.dbOid;
 	Oid			rel_oid = rel->rd_locator.relNumber;
-	const uint8 *k;
-	Size		kl;
-	const uint8 *v;
-	Size		vl;
+	bool		backward = (direction == BackwardScanDirection);
 
 	if (zscan->parallel_skip)
 	{
@@ -708,11 +867,37 @@ zap_tam_scan_getnextslot(TableScanDesc scan,
 	}
 
 	if (zscan->iter == NULL)
+	{
+		if (zscan->tidrange_active && zscan->min_tid_u64 > zscan->max_tid_u64)
+		{
+			ExecClearTuple(slot);
+			return false;
+		}
 		zap_tam_open_rel_iter(zscan);
+		if (zscan->iter == NULL)
+		{
+			ExecClearTuple(slot);
+			return false;
+		}
+	}
+
+	/* Handle SCROLL CURSOR direction reversal across buffered 64-row batches */
+	if (zscan->batch_dir_set && zscan->batch_dir != direction)
+	{
+		Size		n_unused = (zscan->batch.pos < zscan->batch.count) ?
+			(zscan->batch.count - zscan->batch.pos) : 0;
+
+		zap_store_iter_unconsume(zscan->iter, n_unused,
+								 zscan->batch_dir == BackwardScanDirection);
+		zscan->batch.count = 0;
+		zscan->batch.pos = 0;
+		zscan->batch.eof = false;
+		zscan->batch_dir = direction;
+	}
 
 	for (;;)
 	{
-		bool		got;
+		const ZapScanEntry *entry;
 		Oid			kdb;
 		Oid			krel;
 		uint64		ktid;
@@ -721,31 +906,54 @@ zap_tam_scan_getnextslot(TableScanDesc scan,
 
 		CHECK_FOR_INTERRUPTS();
 
-		if (direction == BackwardScanDirection)
-			got = zap_store_iter_prev(zscan->iter, &k, &kl, &v, &vl);
-		else
-			got = zap_store_iter_next(zscan->iter, &k, &kl, &v, &vl);
-
-		if (!got)
+		if (zscan->batch.pos >= zscan->batch.count)
 		{
-			ExecClearTuple(slot);
-			return false;
+			Size		got;
+
+			if (zscan->batch.eof)
+			{
+				ExecClearTuple(slot);
+				return false;
+			}
+
+			got = zap_store_scan_batch(zscan->iter, backward,
+									   zscan->batch.items, ZAP_TAM_SCAN_BATCH);
+			zscan->batch_dir = direction;
+			zscan->batch_dir_set = true;
+
+			if (got == 0)
+			{
+				zscan->batch.count = 0;
+				zscan->batch.pos = 0;
+				zscan->batch.eof = true;
+				ExecClearTuple(slot);
+				return false;
+			}
+
+			zscan->batch.count = got;
+			zscan->batch.pos = 0;
 		}
 
-		if (!zap_decode_tuple_key(k, kl, &kdb, &krel, &ktid, NULL))
+		entry = &zscan->batch.items[zscan->batch.pos++];
+
+		if (!zap_decode_tuple_key(entry->key, entry->klen,
+								  &kdb, &krel, &ktid, NULL))
 			continue;
 		if (kdb != db_oid || krel != rel_oid)
 			continue;
 		if (zscan->tidrange_active &&
 			(ktid < zscan->min_tid_u64 || ktid > zscan->max_tid_u64))
 			continue;
-		if (!zap_tuple_read_header(v, vl, &hdr))
+		if (!zap_tuple_read_header(entry->val, entry->vlen, &hdr))
 			continue;
 
-		if (!zap_tuple_visible(db_oid, rel_oid, ktid, &hdr, scan->rs_snapshot))
+		if (!zap_tuple_satisfies_snapshot(scan->rs_snapshot,
+										  db_oid, rel_oid, ktid,
+										  &hdr, NULL))
 			continue;
 
-		zap_tuple_decode_slot(RelationGetDescr(rel), v, vl, slot);
+		zap_tuple_decode_slot(RelationGetDescr(rel),
+							  entry->val, entry->vlen, slot);
 		zap_u64_to_tid(ktid, &tid);
 		ItemPointerCopy(&tid, &slot->tts_tid);
 		slot->tts_tableOid = RelationGetRelid(rel);
@@ -818,7 +1026,7 @@ zap_tam_parallelscan_reinitialize(Relation rel, ParallelTableScanDesc pscan)
 }
 
 /* ------------------------------------------------------------------------
- * Index fetch callbacks
+ * Stage 2: Secondary Index Fetch Callbacks (B-tree / GIN / BRIN)
  * ------------------------------------------------------------------------
  */
 
@@ -830,6 +1038,14 @@ zap_tam_index_fetch_begin(Relation rel, uint32 flags)
 	zfetch = (ZapIndexFetchData *) palloc0(sizeof(ZapIndexFetchData));
 	zfetch->base.rel = rel;
 	zfetch->base.flags = flags;
+	zfetch->store = zap_store_get_shared(zap_tam_endpoint);
+	zfetch->db_oid = rel->rd_locator.dbOid;
+	zfetch->rel_oid = rel->rd_locator.relNumber;
+	zfetch->fetch_mcxt = AllocSetContextCreate(CurrentMemoryContext,
+											   "ZapIndexFetch",
+											   ALLOCSET_SMALL_SIZES);
+	zfetch->fetches_total = 0;
+	zfetch->hits_total = 0;
 
 	return &zfetch->base;
 }
@@ -837,15 +1053,34 @@ zap_tam_index_fetch_begin(Relation rel, uint32 flags)
 static void
 zap_tam_index_fetch_reset(struct IndexFetchTableData *data)
 {
-	(void) data;
+	ZapIndexFetchData *zfetch = (ZapIndexFetchData *) data;
+
+	if (zfetch != NULL && zfetch->fetch_mcxt != NULL)
+		MemoryContextReset(zfetch->fetch_mcxt);
 }
 
 static void
 zap_tam_index_fetch_end(struct IndexFetchTableData *data)
 {
-	pfree(data);
+	ZapIndexFetchData *zfetch = (ZapIndexFetchData *) data;
+
+	if (zfetch == NULL)
+		return;
+
+	if (zfetch->fetch_mcxt != NULL)
+	{
+		MemoryContextDelete(zfetch->fetch_mcxt);
+		zfetch->fetch_mcxt = NULL;
+	}
+	pfree(zfetch);
 }
 
+/*
+ * Resolve ItemPointer (`tid`) -> 25B SqlTupleKey
+ * (0x02 || db_oid || rel_oid || tid_be64 || inv_xid_be64) point lookup in
+ * ZapDB keyspace 0x02 with full MVCC snapshot visibility check and accurate
+ * `all_dead` feedback for index LP_DEAD hinting.
+ */
 static bool
 zap_tam_index_fetch_tuple(struct IndexFetchTableData *scan,
 						  ItemPointer tid,
@@ -853,18 +1088,18 @@ zap_tam_index_fetch_tuple(struct IndexFetchTableData *scan,
 						  TupleTableSlot *slot,
 						  bool *call_again, bool *all_dead)
 {
+	ZapIndexFetchData *zfetch = (ZapIndexFetchData *) scan;
 	Relation	rel = scan->rel;
-	Oid			db_oid = rel->rd_locator.dbOid;
-	Oid			rel_oid = rel->rd_locator.relNumber;
 	uint64		tid_u64 = zap_tid_to_u64(tid);
-	ZapStore   *store = zap_store_get_shared(zap_tam_endpoint);
+	MemoryContext oldcxt;
 	uint8	   *val = NULL;
 	Size		vlen = 0;
+	bool		found;
 
 	if (call_again != NULL)
 		*call_again = false;
 
-	if (tid_u64 == 0)
+	if (!ItemPointerIsValid(tid) || tid_u64 == 0)
 	{
 		if (all_dead != NULL)
 			*all_dead = true;
@@ -872,13 +1107,24 @@ zap_tam_index_fetch_tuple(struct IndexFetchTableData *scan,
 		return false;
 	}
 
-	if (zap_fetch_tid_version(store, db_oid, rel_oid, tid_u64, snapshot,
-							  NULL, &val, &vlen, NULL, all_dead))
+	zfetch->fetches_total++;
+
+	/* Allocate temporary fetch buffer in per-index-fetch context */
+	MemoryContextReset(zfetch->fetch_mcxt);
+	oldcxt = MemoryContextSwitchTo(zfetch->fetch_mcxt);
+	found = zap_fetch_tid_version(zfetch->store,
+								  zfetch->db_oid, zfetch->rel_oid,
+								  tid_u64, snapshot,
+								  NULL, &val, &vlen, NULL, all_dead);
+	MemoryContextSwitchTo(oldcxt);
+
+	if (found)
 	{
+		zfetch->hits_total++;
 		zap_tuple_decode_slot(RelationGetDescr(rel), val, vlen, slot);
-		pfree(val);
 		ItemPointerCopy(tid, &slot->tts_tid);
 		slot->tts_tableOid = RelationGetRelid(rel);
+		MemoryContextReset(zfetch->fetch_mcxt);
 		return true;
 	}
 
@@ -904,7 +1150,7 @@ zap_tam_tuple_fetch_row_version(Relation rel,
 	uint8	   *val = NULL;
 	Size		vlen = 0;
 
-	if (tid_u64 == 0)
+	if (!ItemPointerIsValid(tid) || tid_u64 == 0)
 		return false;
 
 	if (zap_fetch_tid_version(store, db_oid, rel_oid, tid_u64, snapshot,
@@ -1035,14 +1281,15 @@ zap_tam_index_delete_tuples(Relation rel, TM_IndexDeleteOp *delstate)
 
 static void
 zap_tam_insert_internal(Relation rel, TupleTableSlot *slot,
-						CommandId cid, uint32 options, uint16 extra_flags)
+						CommandId cid, uint32 options, uint32 extra_infomask)
 {
 	ZapStore   *store = zap_store_get_shared(zap_tam_endpoint);
 	Oid			db_oid = rel->rd_locator.dbOid;
 	Oid			rel_oid = rel->rd_locator.relNumber;
 	FullTransactionId full_xid;
-	uint64		xmin_u64;
-	uint16		flags = extra_flags;
+	TransactionId xid = InvalidTransactionId;
+	uint64		xmin_xid;
+	uint32		infomask = extra_infomask;
 	uint64		seq;
 	ItemPointerData tid;
 	uint64		tid_u64;
@@ -1052,30 +1299,32 @@ zap_tam_insert_internal(Relation rel, TupleTableSlot *slot,
 
 	if (options & TABLE_INSERT_FROZEN)
 	{
-		xmin_u64 = (uint64) FrozenTransactionId;
-		flags |= ZAP_TUPLE_FLAG_FROZEN;
+		xmin_xid = (uint64) FrozenTransactionId;
+		infomask |= ZAP_TUPLE_FLAG_FROZEN | ZAP_TUPLE_INFOMASK_XMIN_COMMITTED;
 		full_xid = GetCurrentFullTransactionIdIfAny();
 	}
 	else
 	{
+		xid = GetCurrentTransactionId();
 		full_xid = GetCurrentFullTransactionId();
-		xmin_u64 = U64FromFullTransactionId(full_xid);
+		Assert(TransactionIdEquals(xid, XidFromFullTransactionId(full_xid)));
+		xmin_xid = U64FromFullTransactionId(full_xid);
 	}
 
 	seq = zap_store_alloc_tids(store, db_oid, rel_oid, 1);
 	zap_seq_to_tid(seq, &tid);
 	tid_u64 = zap_tid_to_u64(&tid);
 
-	zap_encode_tuple_key(key, db_oid, rel_oid, tid_u64, xmin_u64);
-	zap_tuple_encode(RelationGetDescr(rel), slot, xmin_u64, 0, flags,
+	zap_encode_tuple_key(key, db_oid, rel_oid, tid_u64, xmin_xid);
+	zap_tuple_encode(RelationGetDescr(rel), slot, xmin_xid, 0, infomask,
 					 &val, &vlen);
 
 	zap_store_put(store, db_oid, rel_oid, key, sizeof(key), val, vlen);
 	pfree(val);
 
 	if ((options & TABLE_INSERT_FROZEN) == 0)
-		zap_cid_record(db_oid, rel_oid, tid_u64,
-					   XidFromFullTransactionId(full_xid), cid, false);
+		zap_cid_record(db_oid, rel_oid, tid_u64, xid,
+					   GetCurrentSubTransactionId(), cid, false);
 	zap_tam_mark_xact_dirty(U64FromFullTransactionId(full_xid));
 
 	ItemPointerCopy(&tid, &slot->tts_tid);
@@ -1130,8 +1379,8 @@ zap_tam_tuple_complete_speculative(Relation rel,
 
 	if (succeeded)
 	{
-		hdr.flags &= (uint16) ~ZAP_TUPLE_FLAG_SPECULATIVE;
-		zap_tuple_patch_header(val, vlen, hdr.flags, hdr.xmax);
+		hdr.infomask &= ~ZAP_TUPLE_FLAG_SPECULATIVE;
+		zap_tuple_patch_header(val, vlen, hdr.infomask, hdr.xmax_xid);
 		zap_store_put(store, db_oid, rel_oid, key, sizeof(key), val, vlen);
 	}
 	else
@@ -1151,8 +1400,10 @@ zap_tam_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 	Oid			db_oid;
 	Oid			rel_oid;
 	FullTransactionId full_xid;
-	uint64		xmin_u64;
-	uint16		flags = 0;
+	TransactionId xid = InvalidTransactionId;
+	SubTransactionId subxid = InvalidSubTransactionId;
+	uint64		xmin_xid;
+	uint32		infomask = 0;
 	uint64		first_seq;
 	ZapWriteOp *ops;
 	uint8	  **bufs;
@@ -1169,14 +1420,17 @@ zap_tam_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 
 	if (options & TABLE_INSERT_FROZEN)
 	{
-		xmin_u64 = (uint64) FrozenTransactionId;
-		flags |= ZAP_TUPLE_FLAG_FROZEN;
+		xmin_xid = (uint64) FrozenTransactionId;
+		infomask |= ZAP_TUPLE_FLAG_FROZEN | ZAP_TUPLE_INFOMASK_XMIN_COMMITTED;
 		full_xid = GetCurrentFullTransactionIdIfAny();
 	}
 	else
 	{
+		xid = GetCurrentTransactionId();
 		full_xid = GetCurrentFullTransactionId();
-		xmin_u64 = U64FromFullTransactionId(full_xid);
+		Assert(TransactionIdEquals(xid, XidFromFullTransactionId(full_xid)));
+		subxid = GetCurrentSubTransactionId();
+		xmin_xid = U64FromFullTransactionId(full_xid);
 	}
 
 	first_seq = zap_store_alloc_tids(store, db_oid, rel_oid, (uint64) nslots);
@@ -1194,15 +1448,14 @@ zap_tam_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 
 		ops[i].is_delete = false;
 		ops[i].klen = ZAP_TUPLE_KEY_LEN;
-		zap_encode_tuple_key(ops[i].key, db_oid, rel_oid, tid_u64, xmin_u64);
-		zap_tuple_encode(RelationGetDescr(rel), slots[i], xmin_u64, 0, flags,
+		zap_encode_tuple_key(ops[i].key, db_oid, rel_oid, tid_u64, xmin_xid);
+		zap_tuple_encode(RelationGetDescr(rel), slots[i], xmin_xid, 0, infomask,
 						 &bufs[i], &vlen);
 		ops[i].val = bufs[i];
 		ops[i].vlen = vlen;
 
 		if ((options & TABLE_INSERT_FROZEN) == 0)
-			zap_cid_record(db_oid, rel_oid, tid_u64,
-						   XidFromFullTransactionId(full_xid), cid, false);
+			zap_cid_record(db_oid, rel_oid, tid_u64, xid, subxid, cid, false);
 
 		ItemPointerCopy(&tid, &slots[i]->tts_tid);
 		slots[i]->tts_tableOid = RelationGetRelid(rel);
@@ -1218,18 +1471,36 @@ zap_tam_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 }
 
 /*
- * Common MVCC conflict check for DELETE, UPDATE, and LOCK.
+ * Common PG19 MVCC conflict check for DELETE and UPDATE (parallels
+ * HeapTupleSatisfiesUpdate). Checks creator xmin first, then checks deleter
+ * xmax with TransactionIdIsInProgress / TransactionIdDidCommit and optional
+ * XactLockTableWait retry.
  */
 static TM_Result
 zap_check_modify_conflict(Relation rel, ItemPointer tid,
 						  Oid db_oid, Oid rel_oid, uint64 tid_u64,
 						  const ZapTupleHeader *hdr,
+						  CommandId cid,
 						  bool wait, XLTW_Oper oper,
-						  TM_FailureData *tmfd, bool *retry_out)
+						  TM_FailureData *tmfd, bool *retry_out,
+						  bool *xmin_committed_out)
 {
-	TransactionId xmax = (TransactionId) (hdr->xmax & 0xFFFFFFFFULL);
+	TransactionId xmin = (TransactionId) (hdr->xmin_xid & 0xFFFFFFFFULL);
+	TransactionId xmax = (TransactionId) (hdr->xmax_xid & 0xFFFFFFFFULL);
+	uint32		infomask = hdr->infomask;
+	bool		xmin_frozen = ((infomask & ZAP_TUPLE_FLAG_FROZEN) != 0) ||
+		TransactionIdEquals(xmin, FrozenTransactionId) ||
+		TransactionIdEquals(xmin, BootstrapTransactionId);
+	bool		xmin_committed = xmin_frozen ||
+		((infomask & ZAP_TUPLE_INFOMASK_XMIN_COMMITTED) != 0);
+	bool		xmax_valid = TransactionIdIsValid(xmax) &&
+		((infomask & ZAP_TUPLE_INFOMASK_XMAX_ABORTED) == 0) &&
+		((infomask & ZAP_TUPLE_INFOMASK_XMAX_LOCK_ONLY) == 0);
 
 	*retry_out = false;
+	if (xmin_committed_out != NULL)
+		*xmin_committed_out = xmin_committed;
+
 	if (tmfd != NULL)
 	{
 		ItemPointerCopy(tid, &tmfd->ctid);
@@ -1238,15 +1509,58 @@ zap_check_modify_conflict(Relation rel, ItemPointer tid,
 		tmfd->traversed = false;
 	}
 
-	if (!TransactionIdIsValid(xmax))
+	/* Step 1: verify creator xmin is visible for modification */
+	if (!xmin_committed)
+	{
+		if ((infomask & ZAP_TUPLE_INFOMASK_XMIN_ABORTED) != 0 ||
+			!TransactionIdIsValid(xmin))
+			return TM_Invisible;
+
+		if (TransactionIdIsCurrentTransactionId(xmin))
+		{
+			ZapCidEntry *ce = zap_cid_find(db_oid, rel_oid, tid_u64, xmin);
+
+			if (ce != NULL && ce->has_cmin && ce->cmin >= cid)
+				return TM_Invisible;
+		}
+		else if (TransactionIdIsInProgress(xmin))
+		{
+			return TM_Invisible;
+		}
+		else if (TransactionIdDidCommit(xmin))
+		{
+			if (xmin_committed_out != NULL)
+				*xmin_committed_out = true;
+		}
+		else
+		{
+			return TM_Invisible;
+		}
+	}
+
+	/* Step 2: verify deleter/updater xmax */
+	if (!xmax_valid)
 		return TM_Ok;
+
+	if ((infomask & ZAP_TUPLE_INFOMASK_XMAX_COMMITTED) != 0)
+	{
+		if (infomask & ZAP_TUPLE_FLAG_UPDATED)
+			return TM_Updated;
+		return TM_Deleted;
+	}
 
 	if (TransactionIdIsCurrentTransactionId(xmax))
 	{
 		ZapCidEntry *ce = zap_cid_find(db_oid, rel_oid, tid_u64, xmax);
 
-		if (tmfd != NULL && ce != NULL && ce->has_cmax)
-			tmfd->cmax = ce->cmax;
+		if (ce != NULL && ce->has_cmax)
+		{
+			if (tmfd != NULL)
+				tmfd->cmax = ce->cmax;
+			if (ce->cmax >= cid)
+				return TM_SelfModified;
+			return TM_Invisible;
+		}
 		return TM_SelfModified;
 	}
 
@@ -1261,12 +1575,12 @@ zap_check_modify_conflict(Relation rel, ItemPointer tid,
 
 	if (TransactionIdDidCommit(xmax))
 	{
-		if (hdr->flags & ZAP_TUPLE_FLAG_UPDATED)
+		if (infomask & ZAP_TUPLE_FLAG_UPDATED)
 			return TM_Updated;
 		return TM_Deleted;
 	}
 
-	/* Previous xmax aborted — tuple is still live and modifiable */
+	/* Previous xmax aborted — tuple is live and modifiable */
 	return TM_Ok;
 }
 
@@ -1286,7 +1600,6 @@ zap_tam_tuple_delete(Relation rel,
 	uint64		tid_u64 = zap_tid_to_u64(tid);
 
 	(void) options;
-	(void) crosscheck;
 
 	for (;;)
 	{
@@ -1295,8 +1608,11 @@ zap_tam_tuple_delete(Relation rel,
 		Size		vlen = 0;
 		ZapTupleHeader hdr;
 		bool		retry = false;
+		bool		xmin_committed = false;
 		TM_Result	res;
+		TransactionId xid;
 		FullTransactionId full_xid;
+		uint64		xid_u64;
 
 		if (!zap_fetch_tid_version(store, db_oid, rel_oid, tid_u64,
 								   SnapshotAny, key, &val, &vlen, &hdr, NULL))
@@ -1312,8 +1628,8 @@ zap_tam_tuple_delete(Relation rel,
 		}
 
 		res = zap_check_modify_conflict(rel, tid, db_oid, rel_oid, tid_u64,
-										&hdr, wait, XLTW_Delete,
-										tmfd, &retry);
+										&hdr, cid, wait, XLTW_Delete,
+										tmfd, &retry, &xmin_committed);
 		if (retry)
 		{
 			pfree(val);
@@ -1325,25 +1641,42 @@ zap_tam_tuple_delete(Relation rel,
 			return res;
 		}
 
-		/* Ensure tuple is visible to the caller's snapshot */
-		if (snapshot != NULL &&
-			!zap_tuple_visible(db_oid, rel_oid, tid_u64, &hdr, snapshot))
+		/* Ensure tuple is visible to the caller's MVCC snapshot */
+		if (snapshot != InvalidSnapshot &&
+			!zap_tuple_satisfies_snapshot(snapshot, db_oid, rel_oid, tid_u64,
+										  &hdr, NULL))
 		{
 			pfree(val);
 			return TM_Invisible;
 		}
 
+		/* Additional RI crosscheck snapshot check */
+		if (crosscheck != InvalidSnapshot &&
+			!zap_tuple_satisfies_snapshot(crosscheck, db_oid, rel_oid, tid_u64,
+										  &hdr, NULL))
+		{
+			pfree(val);
+			return TM_Updated;
+		}
+
+		xid = GetCurrentTransactionId();
 		full_xid = GetCurrentFullTransactionId();
-		hdr.flags |= ZAP_TUPLE_FLAG_DELETED;
-		hdr.xmax = U64FromFullTransactionId(full_xid);
-		zap_tuple_patch_header(val, vlen, hdr.flags, hdr.xmax);
+		Assert(TransactionIdEquals(xid, XidFromFullTransactionId(full_xid)));
+		xid_u64 = U64FromFullTransactionId(full_xid);
+
+		hdr.infomask &= ~ZAP_TUPLE_INFOMASK_XMAX_BITS;
+		hdr.infomask |= ZAP_TUPLE_FLAG_DELETED;
+		if (xmin_committed)
+			hdr.infomask |= ZAP_TUPLE_INFOMASK_XMIN_COMMITTED;
+		hdr.xmax_xid = xid_u64;
+		zap_tuple_patch_header(val, vlen, hdr.infomask, hdr.xmax_xid);
 
 		zap_store_put(store, db_oid, rel_oid, key, sizeof(key), val, vlen);
 		pfree(val);
 
-		zap_cid_record(db_oid, rel_oid, tid_u64,
-					   XidFromFullTransactionId(full_xid), cid, true);
-		zap_tam_mark_xact_dirty(U64FromFullTransactionId(full_xid));
+		zap_cid_record(db_oid, rel_oid, tid_u64, xid,
+					   GetCurrentSubTransactionId(), cid, true);
+		zap_tam_mark_xact_dirty(xid_u64);
 		return TM_Ok;
 	}
 }
@@ -1367,7 +1700,6 @@ zap_tam_tuple_update(Relation rel,
 	uint64		otid_u64 = zap_tid_to_u64(otid);
 
 	(void) options;
-	(void) crosscheck;
 
 	*lockmode = LockTupleExclusive;
 	*update_indexes = TU_None;
@@ -1379,7 +1711,10 @@ zap_tam_tuple_update(Relation rel,
 		Size		old_vlen = 0;
 		ZapTupleHeader old_hdr;
 		bool		retry = false;
+		bool		xmin_committed = false;
 		TM_Result	res;
+		TransactionId xid;
+		SubTransactionId subxid;
 		FullTransactionId full_xid;
 		uint64		xid_u64;
 		uint64		new_seq;
@@ -1404,8 +1739,8 @@ zap_tam_tuple_update(Relation rel,
 		}
 
 		res = zap_check_modify_conflict(rel, otid, db_oid, rel_oid, otid_u64,
-										&old_hdr, wait, XLTW_Update,
-										tmfd, &retry);
+										&old_hdr, cid, wait, XLTW_Update,
+										tmfd, &retry, &xmin_committed);
 		if (retry)
 		{
 			pfree(old_val);
@@ -1417,19 +1752,35 @@ zap_tam_tuple_update(Relation rel,
 			return res;
 		}
 
-		if (snapshot != NULL &&
-			!zap_tuple_visible(db_oid, rel_oid, otid_u64, &old_hdr, snapshot))
+		if (snapshot != InvalidSnapshot &&
+			!zap_tuple_satisfies_snapshot(snapshot, db_oid, rel_oid, otid_u64,
+										  &old_hdr, NULL))
 		{
 			pfree(old_val);
 			return TM_Invisible;
 		}
 
+		if (crosscheck != InvalidSnapshot &&
+			!zap_tuple_satisfies_snapshot(crosscheck, db_oid, rel_oid, otid_u64,
+										  &old_hdr, NULL))
+		{
+			pfree(old_val);
+			return TM_Updated;
+		}
+
+		xid = GetCurrentTransactionId();
 		full_xid = GetCurrentFullTransactionId();
+		Assert(TransactionIdEquals(xid, XidFromFullTransactionId(full_xid)));
+		subxid = GetCurrentSubTransactionId();
 		xid_u64 = U64FromFullTransactionId(full_xid);
 
-		old_hdr.flags |= ZAP_TUPLE_FLAG_UPDATED;
-		old_hdr.xmax = xid_u64;
-		zap_tuple_patch_header(old_val, old_vlen, old_hdr.flags, old_hdr.xmax);
+		old_hdr.infomask &= ~ZAP_TUPLE_INFOMASK_XMAX_BITS;
+		old_hdr.infomask |= ZAP_TUPLE_FLAG_UPDATED;
+		if (xmin_committed)
+			old_hdr.infomask |= ZAP_TUPLE_INFOMASK_XMIN_COMMITTED;
+		old_hdr.xmax_xid = xid_u64;
+		zap_tuple_patch_header(old_val, old_vlen,
+							   old_hdr.infomask, old_hdr.xmax_xid);
 
 		new_seq = zap_store_alloc_tids(store, db_oid, rel_oid, 1);
 		zap_seq_to_tid(new_seq, &new_tid);
@@ -1438,7 +1789,7 @@ zap_tam_tuple_update(Relation rel,
 		zap_tuple_encode(RelationGetDescr(rel), slot, xid_u64, 0, 0,
 						 &new_val, &new_vlen);
 
-		/* Atomic batch: expire old version + insert new version */
+		/* Atomic batch: expire old version (xmax_xid) + insert new version */
 		ops[0].is_delete = false;
 		memcpy(ops[0].key, old_key, ZAP_TUPLE_KEY_LEN);
 		ops[0].klen = ZAP_TUPLE_KEY_LEN;
@@ -1455,10 +1806,8 @@ zap_tam_tuple_update(Relation rel,
 		pfree(old_val);
 		pfree(new_val);
 
-		zap_cid_record(db_oid, rel_oid, otid_u64,
-					   XidFromFullTransactionId(full_xid), cid, true);
-		zap_cid_record(db_oid, rel_oid, new_tid_u64,
-					   XidFromFullTransactionId(full_xid), cid, false);
+		zap_cid_record(db_oid, rel_oid, otid_u64, xid, subxid, cid, true);
+		zap_cid_record(db_oid, rel_oid, new_tid_u64, xid, subxid, cid, false);
 		zap_tam_mark_xact_dirty(xid_u64);
 
 		ItemPointerCopy(&new_tid, &slot->tts_tid);
@@ -1493,6 +1842,7 @@ zap_tam_tuple_lock(Relation rel,
 		Size		vlen = 0;
 		ZapTupleHeader hdr;
 		TransactionId xmax;
+		bool		xmax_valid;
 
 		if (!zap_fetch_tid_version(store, db_oid, rel_oid, tid_u64,
 								   SnapshotAny, NULL, &val, &vlen, &hdr, NULL))
@@ -1501,7 +1851,11 @@ zap_tam_tuple_lock(Relation rel,
 			return TM_Deleted;
 		}
 
-		xmax = (TransactionId) (hdr.xmax & 0xFFFFFFFFULL);
+		xmax = (TransactionId) (hdr.xmax_xid & 0xFFFFFFFFULL);
+		xmax_valid = TransactionIdIsValid(xmax) &&
+			((hdr.infomask & ZAP_TUPLE_INFOMASK_XMAX_ABORTED) == 0) &&
+			((hdr.infomask & ZAP_TUPLE_INFOMASK_XMAX_LOCK_ONLY) == 0);
+
 		if (tmfd != NULL)
 		{
 			ItemPointerCopy(tid, &tmfd->ctid);
@@ -1510,8 +1864,15 @@ zap_tam_tuple_lock(Relation rel,
 			tmfd->traversed = false;
 		}
 
-		if (TransactionIdIsValid(xmax))
+		if (xmax_valid)
 		{
+			if ((hdr.infomask & ZAP_TUPLE_INFOMASK_XMAX_COMMITTED) != 0)
+			{
+				pfree(val);
+				ExecClearTuple(slot);
+				return (hdr.infomask & ZAP_TUPLE_FLAG_UPDATED) ?
+					TM_Updated : TM_Deleted;
+			}
 			if (TransactionIdIsCurrentTransactionId(xmax))
 			{
 				ZapCidEntry *ce = zap_cid_find(db_oid, rel_oid, tid_u64, xmax);
@@ -1550,19 +1911,20 @@ zap_tam_tuple_lock(Relation rel,
 			{
 				pfree(val);
 				ExecClearTuple(slot);
-				return (hdr.flags & ZAP_TUPLE_FLAG_UPDATED) ? TM_Updated : TM_Deleted;
+				return (hdr.infomask & ZAP_TUPLE_FLAG_UPDATED) ?
+					TM_Updated : TM_Deleted;
 			}
 		}
 
-		if (snapshot != NULL &&
-			!zap_tuple_visible(db_oid, rel_oid, tid_u64, &hdr, snapshot))
+		if (snapshot != InvalidSnapshot &&
+			!zap_tuple_satisfies_snapshot(snapshot, db_oid, rel_oid, tid_u64,
+										  &hdr, NULL))
 		{
 			pfree(val);
 			ExecClearTuple(slot);
 			return TM_Invisible;
 		}
 
-		(void) cid;
 		zap_tuple_decode_slot(RelationGetDescr(rel), val, vlen, slot);
 		pfree(val);
 		ItemPointerCopy(tid, &slot->tts_tid);
@@ -1684,14 +2046,13 @@ zap_tam_relation_vacuum(Relation rel,
 	uint8		start_key[ZAP_REL_PREFIX_LEN];
 	uint8		end_key[ZAP_REL_PREFIX_LEN];
 	ZapStoreIter *it;
+	ZapScanEntry batch[ZAP_TAM_SCAN_BATCH];
 	GlobalVisState *vistest;
 	ZapWriteOp *del_ops = NULL;
 	Size		del_count = 0;
 	Size		del_cap = 0;
-	const uint8 *k;
-	Size		kl;
-	const uint8 *v;
-	Size		vl;
+	Size		got;
+	Size		i;
 
 	(void) params;
 	(void) bstrategy;
@@ -1704,31 +2065,35 @@ zap_tam_relation_vacuum(Relation rel,
 							 start_key, sizeof(start_key),
 							 end_key, sizeof(end_key));
 
-	while (zap_store_iter_next(it, &k, &kl, &v, &vl))
+	while ((got = zap_store_scan_batch(it, false, batch, ZAP_TAM_SCAN_BATCH)) > 0)
 	{
-		ZapTupleHeader hdr;
-
-		CHECK_FOR_INTERRUPTS();
-
-		if (kl != ZAP_TUPLE_KEY_LEN || !zap_tuple_read_header(v, vl, &hdr))
-			continue;
-
-		if (zap_tuple_is_dead_to_all(db_oid, rel_oid, &hdr, vistest))
+		for (i = 0; i < got; i++)
 		{
-			if (del_count == del_cap)
+			ZapTupleHeader hdr;
+
+			CHECK_FOR_INTERRUPTS();
+
+			if (batch[i].klen != ZAP_TUPLE_KEY_LEN ||
+				!zap_tuple_read_header(batch[i].val, batch[i].vlen, &hdr))
+				continue;
+
+			if (zap_tuple_is_dead_to_all(db_oid, rel_oid, &hdr, vistest))
 			{
-				del_cap = (del_cap == 0) ? 64 : del_cap * 2;
-				if (del_ops == NULL)
-					del_ops = (ZapWriteOp *) palloc(sizeof(ZapWriteOp) * del_cap);
-				else
-					del_ops = (ZapWriteOp *) repalloc(del_ops, sizeof(ZapWriteOp) * del_cap);
+				if (del_count == del_cap)
+				{
+					del_cap = (del_cap == 0) ? 64 : del_cap * 2;
+					if (del_ops == NULL)
+						del_ops = (ZapWriteOp *) palloc(sizeof(ZapWriteOp) * del_cap);
+					else
+						del_ops = (ZapWriteOp *) repalloc(del_ops, sizeof(ZapWriteOp) * del_cap);
+				}
+				del_ops[del_count].is_delete = true;
+				memcpy(del_ops[del_count].key, batch[i].key, ZAP_TUPLE_KEY_LEN);
+				del_ops[del_count].klen = ZAP_TUPLE_KEY_LEN;
+				del_ops[del_count].val = NULL;
+				del_ops[del_count].vlen = 0;
+				del_count++;
 			}
-			del_ops[del_count].is_delete = true;
-			memcpy(del_ops[del_count].key, k, ZAP_TUPLE_KEY_LEN);
-			del_ops[del_count].klen = ZAP_TUPLE_KEY_LEN;
-			del_ops[del_count].val = NULL;
-			del_ops[del_count].vlen = 0;
-			del_count++;
 		}
 	}
 
@@ -1768,10 +2133,6 @@ zap_tam_scan_analyze_next_tuple(TableScanDesc scan,
 	Relation	rel = scan->rs_rd;
 	Oid			db_oid = rel->rd_locator.dbOid;
 	Oid			rel_oid = rel->rd_locator.relNumber;
-	const uint8 *k;
-	Size		kl;
-	const uint8 *v;
-	Size		vl;
 
 	if (zscan->iter == NULL)
 	{
@@ -1779,8 +2140,9 @@ zap_tam_scan_analyze_next_tuple(TableScanDesc scan,
 		return false;
 	}
 
-	while (zap_store_iter_next(zscan->iter, &k, &kl, &v, &vl))
+	for (;;)
 	{
+		const ZapScanEntry *entry;
 		Oid			kdb;
 		Oid			krel;
 		uint64		ktid;
@@ -1789,17 +2151,46 @@ zap_tam_scan_analyze_next_tuple(TableScanDesc scan,
 
 		CHECK_FOR_INTERRUPTS();
 
-		if (!zap_decode_tuple_key(k, kl, &kdb, &krel, &ktid, NULL))
+		if (zscan->batch.pos >= zscan->batch.count)
+		{
+			Size		got;
+
+			if (zscan->batch.eof)
+			{
+				ExecClearTuple(slot);
+				return false;
+			}
+
+			got = zap_store_scan_batch(zscan->iter, false,
+									   zscan->batch.items, ZAP_TAM_SCAN_BATCH);
+			if (got == 0)
+			{
+				zscan->batch.count = 0;
+				zscan->batch.pos = 0;
+				zscan->batch.eof = true;
+				ExecClearTuple(slot);
+				return false;
+			}
+			zscan->batch.count = got;
+			zscan->batch.pos = 0;
+		}
+
+		entry = &zscan->batch.items[zscan->batch.pos++];
+
+		if (!zap_decode_tuple_key(entry->key, entry->klen,
+								  &kdb, &krel, &ktid, NULL))
 			continue;
 		if (kdb != db_oid || krel != rel_oid)
 			continue;
-		if (!zap_tuple_read_header(v, vl, &hdr))
+		if (!zap_tuple_read_header(entry->val, entry->vlen, &hdr))
 			continue;
 
-		if (zap_tuple_visible(db_oid, rel_oid, ktid, &hdr, SnapshotSelf))
+		if (zap_tuple_satisfies_snapshot(SnapshotSelf, db_oid, rel_oid, ktid,
+										 &hdr, NULL))
 		{
 			*liverows += 1.0;
-			zap_tuple_decode_slot(RelationGetDescr(rel), v, vl, slot);
+			zap_tuple_decode_slot(RelationGetDescr(rel),
+								  entry->val, entry->vlen, slot);
 			zap_u64_to_tid(ktid, &tid);
 			ItemPointerCopy(&tid, &slot->tts_tid);
 			slot->tts_tableOid = RelationGetRelid(rel);
@@ -1810,9 +2201,6 @@ zap_tam_scan_analyze_next_tuple(TableScanDesc scan,
 			*deadrows += 1.0;
 		}
 	}
-
-	ExecClearTuple(slot);
-	return false;
 }
 
 static double
@@ -1834,12 +2222,17 @@ zap_tam_index_build_range_scan(Relation table_rel,
 	TupleTableSlot *slot;
 	TableScanDesc use_scan = scan;
 	bool		own_scan = false;
+	bool		use_tidrange = false;
+	SnapshotData nonvac_snap;
 	Datum		values[INDEX_MAX_KEYS];
 	bool		isnull[INDEX_MAX_KEYS];
 	double		reltuples = 0.0;
 
 	(void) allow_sync;
 	(void) progress;
+
+	if (numblocks == 0)
+		return 0.0;
 
 	estate = CreateExecutorState();
 	econtext = GetPerTupleExprContext(estate);
@@ -1849,13 +2242,41 @@ zap_tam_index_build_range_scan(Relation table_rel,
 
 	if (use_scan == NULL)
 	{
-		Snapshot	snap = anyvisible ? SnapshotAny : SnapshotSelf;
+		Snapshot	snap;
 
-		use_scan = table_beginscan(table_rel, snap, 0, NULL, SO_NONE);
+		if (anyvisible)
+		{
+			memset(&nonvac_snap, 0, sizeof(nonvac_snap));
+			InitNonVacuumableSnapshot(nonvac_snap, GlobalVisTestFor(table_rel));
+			snap = &nonvac_snap;
+		}
+		else
+		{
+			snap = SnapshotSelf;
+		}
+
+		if (numblocks != InvalidBlockNumber)
+		{
+			ItemPointerData mintid;
+			ItemPointerData maxtid;
+
+			ItemPointerSet(&mintid, start_blockno, FirstOffsetNumber);
+			ItemPointerSet(&maxtid, start_blockno + numblocks - 1,
+						   (OffsetNumber) ZAP_TUPLES_PER_BLOCK);
+			use_scan = table_beginscan_tidrange(table_rel, snap,
+												&mintid, &maxtid, SO_NONE);
+			use_tidrange = true;
+		}
+		else
+		{
+			use_scan = table_beginscan(table_rel, snap, 0, NULL, SO_NONE);
+		}
 		own_scan = true;
 	}
 
-	while (table_scan_getnextslot(use_scan, ForwardScanDirection, slot))
+	while (use_tidrange ?
+		   table_scan_getnextslot_tidrange(use_scan, ForwardScanDirection, slot) :
+		   table_scan_getnextslot(use_scan, ForwardScanDirection, slot))
 	{
 		BlockNumber blkno;
 
@@ -1971,6 +2392,9 @@ zap_tam_relation_size(Relation rel, ForkNumber forkNumber)
 {
 	ZapStore   *store;
 	uint64		bytes = 0;
+	uint64		next_seq = 0;
+	uint64		synthetic_nblocks;
+	uint64		min_block_bytes;
 
 	if (forkNumber != MAIN_FORKNUM && forkNumber != InvalidForkNumber)
 		return 0;
@@ -1979,8 +2403,17 @@ zap_tam_relation_size(Relation rel, ForkNumber forkNumber)
 	zap_store_rel_stats(store,
 						rel->rd_locator.dbOid,
 						rel->rd_locator.relNumber,
-						&bytes, NULL, NULL);
-	return bytes;
+						&bytes, NULL, &next_seq);
+
+	/*
+	 * Ensure RelationGetNumberOfBlocks() (used by BRIN and ANALYZE) always
+	 * covers every synthetic block allocated by next_seq.
+	 */
+	synthetic_nblocks = (next_seq > 0) ?
+		((next_seq + ZAP_TUPLES_PER_BLOCK - 1) / ZAP_TUPLES_PER_BLOCK) : 0;
+	min_block_bytes = synthetic_nblocks * (uint64) BLCKSZ;
+
+	return Max(bytes, min_block_bytes);
 }
 
 /*
@@ -2276,6 +2709,7 @@ _PG_init(void)
 	MarkGUCPrefixReserved("zap_tam");
 
 	RegisterXactCallback(zap_tam_xact_callback, NULL);
+	RegisterSubXactCallback(zap_tam_subxact_callback, NULL);
 }
 
 Datum

@@ -3,9 +3,11 @@
  * zap_store_local.c
  *	  Self-contained portable embedded ZAP-binary file-backed fallback store.
  *
- *    Used when zap_tam is compiled without -DHAVE_LIBZAPDB so that
- *    contrib/zap_tam compiles cleanly and passes regression tests out of
- *    the box without requiring libzapdb in the base build image.
+ *    Used when zap_tam runs standalone or in CI regression runs without a
+ *    live /run/hanzo/zapdb.sock daemon or libzapdb. Implements identical
+ *    25-byte big-endian SqlTupleKey ordering, O(log N) binary-search range
+ *    open, 64-row batched scan cursors, and portable "ZPT2" little-endian
+ *    tuple persistence with zero external dependencies.
  *
  *    File layout (100% little-endian framing + 25-byte BE SqlTupleKey +
  *    "ZPT2" LE tuple values; ARM64 <-> x86_64 byte-identical):
@@ -27,8 +29,6 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
-
-#ifndef HAVE_LIBZAPDB
 
 #include <errno.h>
 #include <fcntl.h>
@@ -54,7 +54,7 @@
 #define ZAP_COMMIT_LOG_MAGIC	"ZCM1"
 #define ZAP_COMMIT_LOG_REC_SIZE	24
 
-struct ZapStore
+struct ZapLocalStore
 {
 	char		base_dir[MAXPGPATH];
 };
@@ -69,7 +69,7 @@ typedef struct ZapLocalEntry
 	bool		is_delete;
 } ZapLocalEntry;
 
-struct ZapStoreIter
+struct ZapLocalIter
 {
 	MemoryContext mcxt;
 	ZapLocalEntry *entries;
@@ -245,7 +245,7 @@ zap_entry_qsort_cmp(const void *pa, const void *pb)
 }
 
 static void
-zap_local_rel_path(const ZapStore *store, Oid db_oid, Oid rel_oid,
+zap_local_rel_path(const ZapLocalStore *store, Oid db_oid, Oid rel_oid,
 				   char *out, Size out_size)
 {
 	snprintf(out, out_size, "%s/rel_%u_%u.zap",
@@ -274,7 +274,7 @@ zap_local_ensure_dir(const char *path)
  * requested lock held. Caller must unlock & close fd.
  */
 static int
-zap_local_open_rel_fd(const ZapStore *store, Oid db_oid, Oid rel_oid,
+zap_local_open_rel_fd(const ZapLocalStore *store, Oid db_oid, Oid rel_oid,
 					  bool create, bool exclusive, uint64 *next_seq_out)
 {
 	char		path[MAXPGPATH];
@@ -499,17 +499,18 @@ zap_local_append_record(int fd, uint8 op,
 				 errmsg("zap_tam: failed appending ZAP record: %m")));
 }
 
-ZapStore *
+ZapLocalStore *
 zap_local_open(const char *endpoint)
 {
-	ZapStore   *store;
+	ZapLocalStore *store;
 	const char *dir;
 
-	store = (ZapStore *) MemoryContextAllocZero(TopMemoryContext, sizeof(ZapStore));
+	store = (ZapLocalStore *) MemoryContextAllocZero(TopMemoryContext,
+													 sizeof(ZapLocalStore));
 
 	/*
-	 * When compiled without libzapdb, URI endpoints (unix://, zap+pq://) fall
-	 * back cleanly to the local data directory so CI/standalone runs work.
+	 * URI endpoints (unix://, zap+pq://) fall back cleanly to the local data
+	 * directory when no external daemon or libzapdb is active.
 	 */
 	if (endpoint == NULL || endpoint[0] == '\0' ||
 		strncmp(endpoint, "unix://", 7) == 0 ||
@@ -530,14 +531,14 @@ zap_local_open(const char *endpoint)
 }
 
 void
-zap_local_close(ZapStore *store)
+zap_local_close(ZapLocalStore *store)
 {
 	if (store != NULL)
 		pfree(store);
 }
 
 void
-zap_local_init_rel(ZapStore *store, Oid db_oid, Oid rel_oid)
+zap_local_init_rel(ZapLocalStore *store, Oid db_oid, Oid rel_oid)
 {
 	int			fd;
 
@@ -548,7 +549,7 @@ zap_local_init_rel(ZapStore *store, Oid db_oid, Oid rel_oid)
 }
 
 void
-zap_local_truncate_rel(ZapStore *store, Oid db_oid, Oid rel_oid)
+zap_local_truncate_rel(ZapLocalStore *store, Oid db_oid, Oid rel_oid)
 {
 	int			fd;
 	uint8		hdr[ZAP_LOCAL_HDR_SIZE];
@@ -577,7 +578,7 @@ zap_local_truncate_rel(ZapStore *store, Oid db_oid, Oid rel_oid)
 }
 
 void
-zap_local_copy_rel(ZapStore *store,
+zap_local_copy_rel(ZapLocalStore *store,
 				   Oid src_db, Oid src_rel,
 				   Oid dst_db, Oid dst_rel)
 {
@@ -657,7 +658,7 @@ zap_local_copy_rel(ZapStore *store,
 }
 
 void
-zap_local_compact_rel(ZapStore *store, Oid db_oid, Oid rel_oid)
+zap_local_compact_rel(ZapLocalStore *store, Oid db_oid, Oid rel_oid)
 {
 	char		path[MAXPGPATH];
 	char		tmp_path[MAXPGPATH];
@@ -732,7 +733,7 @@ zap_local_compact_rel(ZapStore *store, Oid db_oid, Oid rel_oid)
 }
 
 void
-zap_local_rel_stats(ZapStore *store, Oid db_oid, Oid rel_oid,
+zap_local_rel_stats(ZapLocalStore *store, Oid db_oid, Oid rel_oid,
 					uint64 *bytes_out, uint64 *entries_out,
 					uint64 *next_seq_out)
 {
@@ -774,7 +775,7 @@ zap_local_rel_stats(ZapStore *store, Oid db_oid, Oid rel_oid,
 }
 
 uint64
-zap_local_alloc_tids(ZapStore *store, Oid db_oid, Oid rel_oid, uint64 count)
+zap_local_alloc_tids(ZapLocalStore *store, Oid db_oid, Oid rel_oid, uint64 count)
 {
 	int			fd;
 	uint64		cur = 0;
@@ -797,7 +798,7 @@ zap_local_alloc_tids(ZapStore *store, Oid db_oid, Oid rel_oid, uint64 count)
 }
 
 void
-zap_local_put(ZapStore *store, Oid db_oid, Oid rel_oid,
+zap_local_put(ZapLocalStore *store, Oid db_oid, Oid rel_oid,
 			  const uint8 *key, Size klen,
 			  const uint8 *val, Size vlen)
 {
@@ -818,7 +819,7 @@ zap_local_put(ZapStore *store, Oid db_oid, Oid rel_oid,
 }
 
 void
-zap_local_delete(ZapStore *store, Oid db_oid, Oid rel_oid,
+zap_local_delete(ZapLocalStore *store, Oid db_oid, Oid rel_oid,
 				 const uint8 *key, Size klen)
 {
 	int			fd;
@@ -838,7 +839,7 @@ zap_local_delete(ZapStore *store, Oid db_oid, Oid rel_oid,
 }
 
 bool
-zap_local_get(ZapStore *store, Oid db_oid, Oid rel_oid,
+zap_local_get(ZapLocalStore *store, Oid db_oid, Oid rel_oid,
 			  const uint8 *key, Size klen,
 			  uint8 **val_out, Size *vlen_out)
 {
@@ -890,7 +891,7 @@ zap_local_get(ZapStore *store, Oid db_oid, Oid rel_oid,
 }
 
 void
-zap_local_batch_commit(ZapStore *store, Oid db_oid, Oid rel_oid,
+zap_local_batch_commit(ZapLocalStore *store, Oid db_oid, Oid rel_oid,
 					   const ZapWriteOp *ops, Size nops)
 {
 	int			fd;
@@ -924,20 +925,24 @@ zap_local_batch_commit(ZapStore *store, Oid db_oid, Oid rel_oid,
 	close(fd);
 }
 
-ZapStoreIter *
-zap_local_iter_open(ZapStore *store, Oid db_oid, Oid rel_oid,
+/*
+ * Open an ordered local range iterator over [start_key, end_key) using
+ * O(log N) binary search on the sorted live entry array.
+ */
+ZapLocalIter *
+zap_local_iter_open(ZapLocalStore *store, Oid db_oid, Oid rel_oid,
 					const uint8 *start_key, Size start_len,
 					const uint8 *end_key, Size end_len)
 {
 	MemoryContext mcxt;
 	MemoryContext oldcxt;
-	ZapStoreIter *it;
+	ZapLocalIter *it;
 	int			fd;
 
 	mcxt = AllocSetContextCreate(CurrentMemoryContext,
 								 "ZapLocalIter",
 								 ALLOCSET_DEFAULT_SIZES);
-	it = (ZapStoreIter *) MemoryContextAllocZero(mcxt, sizeof(ZapStoreIter));
+	it = (ZapLocalIter *) MemoryContextAllocZero(mcxt, sizeof(ZapLocalIter));
 	it->mcxt = mcxt;
 	it->pos = -1;
 	it->started = false;
@@ -949,8 +954,10 @@ zap_local_iter_open(ZapStore *store, Oid db_oid, Oid rel_oid,
 	{
 		ZapLocalEntry *all_entries = NULL;
 		Size		all_count = 0;
-		Size		i;
-		Size		matched = 0;
+		Size		lo = 0;
+		Size		hi;
+		Size		range_end;
+		Size		matched;
 
 		zap_local_load_entries(fd, mcxt, &all_entries, &all_count);
 		zap_local_unlock_fd(fd);
@@ -958,87 +965,175 @@ zap_local_iter_open(ZapStore *store, Oid db_oid, Oid rel_oid,
 
 		if (all_count > 0)
 		{
-			oldcxt = MemoryContextSwitchTo(mcxt);
-			it->entries = (ZapLocalEntry *) palloc(sizeof(ZapLocalEntry) * all_count);
-			for (i = 0; i < all_count; i++)
+			/* Binary search lower bound >= start_key */
+			if (start_key != NULL && start_len > 0)
 			{
-				if (start_key != NULL && start_len > 0 &&
-					zap_key_cmp(all_entries[i].key, all_entries[i].klen,
-								start_key, start_len) < 0)
-					continue;
-				if (end_key != NULL && end_len > 0 &&
-					zap_key_cmp(all_entries[i].key, all_entries[i].klen,
-								end_key, end_len) >= 0)
-					break;
-				it->entries[matched++] = all_entries[i];
+				lo = 0;
+				hi = all_count;
+				while (lo < hi)
+				{
+					Size		mid = lo + (hi - lo) / 2;
+
+					if (zap_key_cmp(all_entries[mid].key, all_entries[mid].klen,
+									start_key, start_len) < 0)
+						lo = mid + 1;
+					else
+						hi = mid;
+				}
 			}
-			it->count = matched;
+
+			/* Binary search upper bound < end_key */
+			if (end_key != NULL && end_len > 0)
+			{
+				Size		ulo = lo;
+				Size		uhi = all_count;
+
+				while (ulo < uhi)
+				{
+					Size		mid = ulo + (uhi - ulo) / 2;
+
+					if (zap_key_cmp(all_entries[mid].key, all_entries[mid].klen,
+									end_key, end_len) < 0)
+						ulo = mid + 1;
+					else
+						uhi = mid;
+				}
+				range_end = ulo;
+			}
+			else
+			{
+				range_end = all_count;
+			}
+
+			matched = (range_end > lo) ? (range_end - lo) : 0;
+			if (matched > 0)
+			{
+				oldcxt = MemoryContextSwitchTo(mcxt);
+				it->entries = (ZapLocalEntry *) palloc(sizeof(ZapLocalEntry) * matched);
+				memcpy(it->entries, all_entries + lo, sizeof(ZapLocalEntry) * matched);
+				it->count = matched;
+				MemoryContextSwitchTo(oldcxt);
+			}
 			pfree(all_entries);
-			MemoryContextSwitchTo(oldcxt);
 		}
 	}
 
 	return it;
 }
 
-bool
-zap_local_iter_next(ZapStoreIter *it,
-					const uint8 **key_out, Size *klen_out,
-					const uint8 **val_out, Size *vlen_out)
+Size
+zap_local_scan_batch(ZapLocalIter *it,
+					 bool backward,
+					 ZapScanEntry *out_entries,
+					 Size max_entries)
 {
-	if (it == NULL || it->count == 0)
-		return false;
+	Size		n = 0;
 
-	if (!it->started)
+	if (it == NULL || it->count == 0 || max_entries == 0)
+		return 0;
+
+	if (!backward)
 	{
+		int64		next_pos = !it->started ? 0 : (it->pos + 1);
+
 		it->started = true;
-		it->pos = 0;
+		if (next_pos >= (int64) it->count)
+		{
+			it->pos = (int64) it->count;
+			return 0;
+		}
+		while (n < max_entries && next_pos < (int64) it->count)
+		{
+			out_entries[n].key = it->entries[next_pos].key;
+			out_entries[n].klen = it->entries[next_pos].klen;
+			out_entries[n].val = it->entries[next_pos].val;
+			out_entries[n].vlen = it->entries[next_pos].vlen;
+			it->pos = next_pos;
+			next_pos++;
+			n++;
+		}
 	}
 	else
 	{
-		it->pos++;
+		int64		next_pos = !it->started ? ((int64) it->count - 1) : (it->pos - 1);
+
+		it->started = true;
+		if (next_pos < 0)
+		{
+			it->pos = -1;
+			return 0;
+		}
+		while (n < max_entries && next_pos >= 0)
+		{
+			out_entries[n].key = it->entries[next_pos].key;
+			out_entries[n].klen = it->entries[next_pos].klen;
+			out_entries[n].val = it->entries[next_pos].val;
+			out_entries[n].vlen = it->entries[next_pos].vlen;
+			it->pos = next_pos;
+			next_pos--;
+			n++;
+		}
 	}
 
-	if (it->pos < 0 || (Size) it->pos >= it->count)
+	return n;
+}
+
+void
+zap_local_iter_unconsume(ZapLocalIter *it, Size n_unused, bool was_backward)
+{
+	if (it == NULL || !it->started || n_unused == 0)
+		return;
+
+	if (!was_backward)
+	{
+		it->pos -= (int64) n_unused;
+		if (it->pos < -1)
+			it->pos = -1;
+	}
+	else
+	{
+		it->pos += (int64) n_unused;
+		if (it->pos > (int64) it->count)
+			it->pos = (int64) it->count;
+	}
+}
+
+bool
+zap_local_iter_next(ZapLocalIter *it,
+					const uint8 **key_out, Size *klen_out,
+					const uint8 **val_out, Size *vlen_out)
+{
+	ZapScanEntry entry;
+
+	if (zap_local_scan_batch(it, false, &entry, 1) == 0)
 		return false;
 
-	*key_out = it->entries[it->pos].key;
-	*klen_out = it->entries[it->pos].klen;
-	*val_out = it->entries[it->pos].val;
-	*vlen_out = it->entries[it->pos].vlen;
+	*key_out = entry.key;
+	*klen_out = entry.klen;
+	*val_out = entry.val;
+	*vlen_out = entry.vlen;
 	return true;
 }
 
 bool
-zap_local_iter_prev(ZapStoreIter *it,
+zap_local_iter_prev(ZapLocalIter *it,
 					const uint8 **key_out, Size *klen_out,
 					const uint8 **val_out, Size *vlen_out)
 {
-	if (it == NULL || it->count == 0)
+	ZapScanEntry entry;
+
+	if (zap_local_scan_batch(it, true, &entry, 1) == 0)
 		return false;
 
-	if (!it->started)
-	{
-		it->started = true;
-		it->pos = (int64) it->count - 1;
-	}
-	else
-	{
-		it->pos--;
-	}
-
-	if (it->pos < 0 || (Size) it->pos >= it->count)
-		return false;
-
-	*key_out = it->entries[it->pos].key;
-	*klen_out = it->entries[it->pos].klen;
-	*val_out = it->entries[it->pos].val;
-	*vlen_out = it->entries[it->pos].vlen;
+	*key_out = entry.key;
+	*klen_out = entry.klen;
+	*val_out = entry.val;
+	*vlen_out = entry.vlen;
 	return true;
 }
 
 void
-zap_local_iter_rewind(ZapStoreIter *it)
+zap_local_iter_rewind(ZapLocalIter *it)
 {
 	if (it == NULL)
 		return;
@@ -1047,7 +1142,7 @@ zap_local_iter_rewind(ZapStoreIter *it)
 }
 
 void
-zap_local_iter_close(ZapStoreIter *it)
+zap_local_iter_close(ZapLocalIter *it)
 {
 	if (it == NULL)
 		return;
@@ -1055,7 +1150,7 @@ zap_local_iter_close(ZapStoreIter *it)
 }
 
 void
-zap_local_notify_commit(ZapStore *store, uint64 full_xid, uint64 lsn,
+zap_local_notify_commit(ZapLocalStore *store, uint64 full_xid, uint64 lsn,
 						bool quasar_enabled)
 {
 	char		log_path[MAXPGPATH];
@@ -1082,5 +1177,3 @@ zap_local_notify_commit(ZapStore *store, uint64 full_xid, uint64 lsn,
 	}
 	close(fd);
 }
-
-#endif							/* !HAVE_LIBZAPDB */

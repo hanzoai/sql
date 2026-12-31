@@ -111,7 +111,9 @@ zap_prefix_upper_bound(const uint8 *prefix, Size len, uint8 *out)
 bool
 zap_tuple_read_header(const uint8 *buf, Size len, ZapTupleHeader *hdr)
 {
-	if (buf == NULL || len < ZAP_TUPLE_HDR_SIZE)
+	uint16		version;
+
+	if (buf == NULL || len < ZAP_TUPLE_HDR_SIZE_V1)
 		return false;
 
 	if (buf[0] != ZAP_TUPLE_MAGIC_0 ||
@@ -120,38 +122,76 @@ zap_tuple_read_header(const uint8 *buf, Size len, ZapTupleHeader *hdr)
 		buf[3] != ZAP_TUPLE_MAGIC_3)
 		return false;
 
-	hdr->version = zap_get_le16(buf + 4);
-	if (hdr->version != ZAP_TUPLE_VERSION)
-		return false;
+	version = zap_get_le16(buf + 4);
+	if (version == ZAP_TUPLE_VERSION)
+	{
+		if (len < ZAP_TUPLE_HDR_SIZE)
+			return false;
 
-	hdr->flags = zap_get_le16(buf + 6);
-	hdr->xmin = zap_get_le64(buf + 8);
-	hdr->xmax = zap_get_le64(buf + 16);
-	hdr->natts = zap_get_le16(buf + 24);
-	hdr->reserved = zap_get_le16(buf + 26);
+		hdr->version = version;
+		hdr->natts = zap_get_le16(buf + 6);
+		hdr->xmin_xid = zap_get_le64(buf + 8);
+		hdr->xmax_xid = zap_get_le64(buf + 16);
+		hdr->infomask = zap_get_le32(buf + 24);
+		hdr->tuple_len = zap_get_le32(buf + 28);
+		hdr->hdr_size = ZAP_TUPLE_HDR_SIZE;
 
-	return true;
+		if (hdr->tuple_len < ZAP_TUPLE_HDR_SIZE ||
+			(Size) hdr->tuple_len > len)
+			return false;
+		return true;
+	}
+	else if (version == ZAP_TUPLE_VERSION_V1)
+	{
+		hdr->version = version;
+		hdr->infomask = (uint32) zap_get_le16(buf + 6);
+		hdr->xmin_xid = zap_get_le64(buf + 8);
+		hdr->xmax_xid = zap_get_le64(buf + 16);
+		hdr->natts = zap_get_le16(buf + 24);
+		hdr->tuple_len = (uint32) len;
+		hdr->hdr_size = ZAP_TUPLE_HDR_SIZE_V1;
+		return true;
+	}
+
+	return false;
 }
 
 void
-zap_tuple_patch_header(uint8 *buf, Size len, uint16 flags, uint64 xmax)
+zap_tuple_patch_header(uint8 *buf, Size len, uint32 infomask, uint64 xmax_xid)
 {
-	if (buf == NULL || len < ZAP_TUPLE_HDR_SIZE)
+	uint16		version;
+
+	if (buf == NULL || len < ZAP_TUPLE_HDR_SIZE_V1)
 		elog(ERROR, "zap_tam: cannot patch truncated ZPT2 tuple (%zu bytes)", len);
 
-	zap_put_le16(buf + 6, flags);
-	zap_put_le64(buf + 16, xmax);
+	version = zap_get_le16(buf + 4);
+	if (version == ZAP_TUPLE_VERSION)
+	{
+		if (len < ZAP_TUPLE_HDR_SIZE)
+			elog(ERROR, "zap_tam: cannot patch truncated ZPT2 v2 tuple (%zu bytes)", len);
+		zap_put_le64(buf + 16, xmax_xid);
+		zap_put_le32(buf + 24, infomask);
+	}
+	else if (version == ZAP_TUPLE_VERSION_V1)
+	{
+		zap_put_le16(buf + 6, (uint16) (infomask & 0xFFFFU));
+		zap_put_le64(buf + 16, xmax_xid);
+	}
+	else
+	{
+		elog(ERROR, "zap_tam: unsupported ZPT2 tuple version %u", version);
+	}
 }
 
 /*
- * Encode a TupleTableSlot into canonical little-endian "ZPT2" wire format.
+ * Encode a TupleTableSlot into canonical little-endian "ZPT2" v2 wire format.
  * Allocates *out_buf in CurrentMemoryContext; caller must pfree(*out_buf).
  * All varlena values (including multi-MiB payloads) are stored inline without
  * TOAST tables.
  */
 void
 zap_tuple_encode(TupleDesc tupdesc, TupleTableSlot *slot,
-				 uint64 xmin, uint64 xmax, uint16 flags,
+				 uint64 xmin_xid, uint64 xmax_xid, uint32 infomask,
 				 uint8 **out_buf, Size *out_len)
 {
 	int			natts;
@@ -227,19 +267,24 @@ zap_tuple_encode(TupleDesc tupdesc, TupleTableSlot *slot,
 		}
 	}
 
+	if (total_len > PG_UINT32_MAX)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("zap_tam: encoded ZPT2 tuple exceeds 32-bit tuple_len")));
+
 	buf = (uint8 *) palloc(total_len);
 
-	/* Write canonical 28-byte LE header */
+	/* Write canonical 32-byte LE "ZPT2" v2 header */
 	buf[0] = ZAP_TUPLE_MAGIC_0;
 	buf[1] = ZAP_TUPLE_MAGIC_1;
 	buf[2] = ZAP_TUPLE_MAGIC_2;
 	buf[3] = ZAP_TUPLE_MAGIC_3;
 	zap_put_le16(buf + 4, ZAP_TUPLE_VERSION);
-	zap_put_le16(buf + 6, flags);
-	zap_put_le64(buf + 8, xmin);
-	zap_put_le64(buf + 16, xmax);
-	zap_put_le16(buf + 24, (uint16) natts);
-	zap_put_le16(buf + 26, 0);
+	zap_put_le16(buf + 6, (uint16) natts);
+	zap_put_le64(buf + 8, xmin_xid);
+	zap_put_le64(buf + 16, xmax_xid);
+	zap_put_le32(buf + 24, infomask);
+	zap_put_le32(buf + 28, (uint32) total_len);
 
 	bitmap = buf + ZAP_TUPLE_HDR_SIZE;
 	if (bitmap_len > 0)
@@ -358,11 +403,11 @@ zap_tuple_decode_slot(TupleDesc tupdesc,
 	decode_natts = Min(stored_natts, desc_natts);
 	bitmap_len = (Size) ((stored_natts + 7) / 8);
 
-	if (len < ZAP_TUPLE_HDR_SIZE + bitmap_len)
+	if ((Size) hdr.tuple_len < (Size) hdr.hdr_size + bitmap_len)
 		elog(ERROR, "zap_tam: truncated ZPT2 null bitmap");
 
-	bitmap = buf + ZAP_TUPLE_HDR_SIZE;
-	end_ptr = buf + len;
+	bitmap = buf + hdr.hdr_size;
+	end_ptr = buf + hdr.tuple_len;
 
 	/* Pass 1: validate payload bounds and measure pass-by-ref arena size */
 	scan_ptr = bitmap + bitmap_len;
