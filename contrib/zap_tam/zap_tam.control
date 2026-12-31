@@ -1,0 +1,5 @@
+# zap_tam extension
+comment = 'Hanzo SQL native ZapDB Table Access Method (USING zapdb, portable LE ZPT2 tuples, zero TOAST)'
+default_version = '1.0'
+module_pathname = '$libdir/zap_tam'
+relocatable = true
