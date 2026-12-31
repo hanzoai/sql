@@ -9,13 +9,13 @@ set -euo pipefail
 [ $# = 3 ] || { sed -n 2,8p "$0"; exit 2; }
 verb=$1 B=$2 W=$(realpath -m "$3")
 sock=$(mktemp -d) # a unix socket path must be short
-run() { "$B/pg_ctl" -D "$1" -l "$W/log" -w -t 300 -o "-k $sock -c listen_addresses=" "$2"; }
-sql() { "$B/psql" -X -v ON_ERROR_STOP=1 -h "$sock" -d postgres -Atq "$@"; }
+run() { "$B/sql_ctl" -D "$1" -l "$W/log" -w -t 300 -o "-k $sock -c listen_addresses=" "$2"; }
+sql() { "$B/sql" -X -v ON_ERROR_STOP=1 -h "$sock" -d postgres -Atq "$@"; }
 live=
 finish() {
   status=$?
   [ "$status" = 0 ] || tail -n 40 "$W/log" 2>/dev/null
-  [ -z "$live" ] || "$B/pg_ctl" -D "$live" -m immediate stop >/dev/null 2>&1 || :
+  [ -z "$live" ] || "$B/sql_ctl" -D "$live" -m immediate stop >/dev/null 2>&1 || :
   rm -rf "$sock"
 }
 trap finish EXIT
@@ -23,7 +23,7 @@ trap finish EXIT
 case $verb in
 write)
   mkdir -p "$W/wal"
-  "$B/initdb" -D "$W/live" --encoding=UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8 \
+  "$B/sql_initdb" -D "$W/live" --encoding=UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8 \
     --locale=C.UTF-8 --data-checksums --auth=trust >/dev/null
   cat >>"$W/live/postgresql.conf" <<EOF
 wal_level = replica
@@ -39,7 +39,7 @@ CREATE TABLE chunks (id integer PRIMARY KEY, payload text NOT NULL);
 ALTER TABLE chunks ALTER COLUMN payload SET STORAGE EXTERNAL;
 INSERT INTO chunks SELECT i, repeat(md5(i::text), 512) FROM generate_series(1, 64) i;
 SQL
-  "$B/pg_basebackup" -h "$sock" -D "$W/base" -c fast -X none --manifest-checksums=SHA256
+  "$B/sql_basebackup" -h "$sock" -D "$W/base" -c fast -X none --manifest-checksums=SHA256
   sql <<'SQL'
 CREATE EXTENSION pageinspect;
 CREATE EXTENSION amcheck;
@@ -129,11 +129,11 @@ SQL
   ;;
 check)
   # A manifest without the required WAL must fail before the server starts.
-  if "$B/pg_verifybackup" --quiet --wal-path="$sock" "$W/base" 2>"$W/missing-wal.log"; then
+  if "$B/sql_verifybackup" --quiet --wal-path="$sock" "$W/base" 2>"$W/missing-wal.log"; then
     echo 'accepted a base backup without its required WAL' >&2
     exit 1
   fi
-  "$B/pg_verifybackup" --quiet --wal-path="$W/wal" "$W/base"
+  "$B/sql_verifybackup" --quiet --wal-path="$W/wal" "$W/base"
   live=$W/base
   chmod 700 "$live"
   cat >>"$live/postgresql.conf" <<EOF
@@ -188,7 +188,7 @@ VACUUM (FREEZE, DISABLE_PAGE_SKIPPING) chunks, churn;
 SELECT check_heaps();
 SQL
   run "$live" stop; live=
-  "$B/pg_checksums" --check -D "$W/base"
+  "$B/sql_checksums" --check -D "$W/base"
   echo "portable: replayed, identical and writable on $(uname -m)"
   ;;
 *) sed -n 2,8p "$0"; exit 2 ;;

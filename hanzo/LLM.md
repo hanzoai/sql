@@ -8,7 +8,7 @@
 - **Primary OLTP Database** - Core business data
 - **pgvector Extension** - Vector embeddings for AI
 - **Multi-tenant Support** - Organization-scoped schemas
-- **Native Hanzo HA (Quasar Consensus)** - Zero Patroni/Raft; `hanzo-sql-ha` (`cmd/sqlha/`, entrypoint `sqlha`) coordinates physical streaming replication, monotonic `hanzo_ha_fence` epochs, fail-closed demotion, highest-LSN standby promotion (Quasar CAS before `pg_ctl promote`), and `pg_rewind` rejoin via `hanzoai/ha` and local `hanzod` (`127.0.0.1:2379`).
+- **Native Hanzo HA (Quasar Consensus)** - Zero Patroni/Raft; `hanzo-sql-ha` (`cmd/sqlha/`, entrypoint `sqlha`) coordinates physical streaming replication, monotonic `hanzo_ha_fence` epochs, fail-closed demotion, highest-LSN standby promotion (Quasar CAS before `sql_ctl promote`), and `sql_rewind` rejoin via `hanzoai/ha` and local `hanzod` (`127.0.0.1:2379`).
 
 Repository: https://github.com/hanzoai/sql
 
@@ -37,7 +37,7 @@ cd hanzo
 docker compose up -d
 
 # Connect to Hanzo SQL
-docker exec -it hanzo-sql psql -U hanzo -d hanzo
+docker exec -it hanzo-sql sql -U hanzo -d hanzo
 ```
 
 ## Hanzo Extensions

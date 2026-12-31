@@ -21,11 +21,13 @@ jobs:
       - name: Build the server
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends build-essential bison flex perl pkg-config zlib1g-dev >/dev/null
-          ./configure -q --prefix=/tmp/sql --without-readline --without-icu
-          make -s -j"$(nproc)" install
-          for m in amcheck pageinspect pg_trgm; do make -s -j"$(nproc)" -C contrib/$m install; done
+          # Native runner tools are pinned in hanzoai/runner on both architectures.
+          for tool in cc make bison flex perl pkg-config; do command -v "$tool"; done
+          pkg-config --exists zlib
+          CPPFLAGS="$(pkg-config --cflags zlib)" LDFLAGS="$(pkg-config --libs-only-L zlib)" \
+            ./configure -q --prefix=/tmp/sql --without-readline --without-icu
+          make -s -j2 install
+          for m in amcheck pageinspect pg_trgm; do make -s -j2 -C contrib/$m install; done
       - name: Write
         run: |
           set -euo pipefail

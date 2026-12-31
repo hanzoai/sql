@@ -61,12 +61,12 @@ def free_ports(count):
 
 
 def bindir():
-    found = shutil.which("pg_config")
+    found = shutil.which("sql_config") or shutil.which("pg_config")
     if found:
         return subprocess.check_output([found, "--bindir"], text=True).strip()
     versions = sorted(glob.glob("/usr/lib/postgresql/*/bin"), key=lambda p: int(p.split("/")[-2]))
     if not versions:
-        raise RuntimeError("no PostgreSQL server binaries: put pg_config on PATH")
+        raise RuntimeError("no Hanzo SQL server binaries: put sql_config on PATH")
     return versions[-1]
 
 
@@ -116,7 +116,10 @@ class Member:
             self.log.close()
         data = os.path.join(self.dir, "data")
         if os.path.exists(os.path.join(data, "postmaster.pid")):
-            subprocess.run([os.path.join(bindir(), "pg_ctl"), "-D", data, "-m", "immediate", "stop"],
+            ctl = os.path.join(bindir(), "sql_ctl")
+            if not os.path.exists(ctl):
+                ctl = os.path.join(bindir(), "pg_ctl")
+            subprocess.run([ctl, "-D", data, "-m", "immediate", "stop"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def ready(self, path):

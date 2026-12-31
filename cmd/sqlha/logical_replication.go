@@ -32,9 +32,9 @@ const (
 
 var (
 	// ErrCrossArchPhysicalForbidden is returned fail-closed if any physical replication
-	// operation (pg_basebackup, pg_rewind, standby.signal / primary_conninfo) is
+	// operation (sql_basebackup, sql_rewind, standby.signal / primary_conninfo) is
 	// attempted when primary.Arch != local.Arch.
-	ErrCrossArchPhysicalForbidden = errors.New("sqlha: cross-architecture physical replication (pg_basebackup/pg_rewind/standby.signal) is forbidden")
+	ErrCrossArchPhysicalForbidden = errors.New("sqlha: cross-architecture physical replication (sql_basebackup/sql_rewind/standby.signal) is forbidden")
 
 	// ErrLogicalReplicationRequired is returned when a cross-architecture standby
 	// cannot configure logical replication because no controller is wired.

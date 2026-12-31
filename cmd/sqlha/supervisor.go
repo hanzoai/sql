@@ -187,19 +187,19 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		HATLSKey:                  get("QUASAR_TLS_KEY"),
 		HATLSCA:                   get("QUASAR_TLS_CA"),
 		HATLSServer:               get("QUASAR_TLS_SERVER_NAME"),
-		HARequirePQ:          true,
-		HAPurePQ:             true,
-		ZAPPQListen:          get("ZAP_LISTEN"),
-		ZAPBackendAddr:       stripZAPScheme(defaultIfEmpty(get("ZAP_BACKEND_ADDR"), defaultZAPBackendAddr)),
-		ZAPBackendTLSCert:    get("ZAP_BACKEND_TLS_CERT"),
-		ZAPBackendTLSKey:     get("ZAP_BACKEND_TLS_KEY"),
-		ZAPBackendTLSCA:      get("ZAP_BACKEND_TLS_CA"),
-		ZAPBackendServerName: get("ZAP_BACKEND_SERVER_NAME"),
-		ZAPTLSCert:           get("ZAP_TLS_CERT"),
-		ZAPTLSKey:            get("ZAP_TLS_KEY"),
-		ZAPTLSCA:             get("ZAP_TLS_CA"),
-		ZAPRequireClientCert: true,
-		ZAPPurePQ:            true,
+		HARequirePQ:               true,
+		HAPurePQ:                  true,
+		ZAPPQListen:               get("ZAP_LISTEN"),
+		ZAPBackendAddr:            stripZAPScheme(defaultIfEmpty(get("ZAP_BACKEND_ADDR"), defaultZAPBackendAddr)),
+		ZAPBackendTLSCert:         get("ZAP_BACKEND_TLS_CERT"),
+		ZAPBackendTLSKey:          get("ZAP_BACKEND_TLS_KEY"),
+		ZAPBackendTLSCA:           get("ZAP_BACKEND_TLS_CA"),
+		ZAPBackendServerName:      get("ZAP_BACKEND_SERVER_NAME"),
+		ZAPTLSCert:                get("ZAP_TLS_CERT"),
+		ZAPTLSKey:                 get("ZAP_TLS_KEY"),
+		ZAPTLSCA:                  get("ZAP_TLS_CA"),
+		ZAPRequireClientCert:      true,
+		ZAPPurePQ:                 true,
 	}
 
 	// Canonical zero-config PQ-TLS bundle auto-load from /etc/hanzo/pq-zap-tls
@@ -497,7 +497,7 @@ func (c Config) FencedAppName() string {
 	return fencedAppNamePrefix + c.NodeID
 }
 
-// ProcessController abstracts local Hanzo SQL (`sqld`) process, replication config, promote, and sql-rewind operations.
+// ProcessController abstracts local Hanzo SQL (`sqld`) process, replication config, promote, and sql_rewind operations.
 type ProcessController interface {
 	Start(ctx context.Context) error
 	Stop(ctx context.Context) error
@@ -540,7 +540,7 @@ type SupervisorStatus struct {
 
 // Supervisor manages a local Hanzo SQL (`sqld`) instance using Hanzo HA Quasar consensus leases,
 // monotonic `hanzo_ha_fence` epochs, fail-closed demotion, highest-LSN standby promotion,
-// same-arch sql-rewind rejoin, and cross-arch PostgreSQL 19.0 logical replication.
+// same-arch sql_rewind rejoin, and cross-arch PostgreSQL 19.0 logical replication.
 type Supervisor struct {
 	cfg         Config
 	store       lease.Store
@@ -1021,7 +1021,7 @@ func (s *Supervisor) isCrossArchPrimary(primary lease.WriterLease) (bool, string
 func (s *Supervisor) maintainStandby(ctx context.Context, primary lease.WriterLease) error {
 	// HARD CROSS-ARCH PHYSICAL GUARD:
 	// Whenever primary.Arch != "" && local.Arch != "" && primary.Arch != local.Arch,
-	// NEVER run pg_basebackup, pg_rewind, or write standby.signal / primary_conninfo.
+	// NEVER run sql_basebackup, sql_rewind, or write standby.signal / primary_conninfo.
 	// Transition directly to PostgreSQL 19.0 Logical Standby Mode instead.
 	if crossArch, primaryArch := s.isCrossArchPrimary(primary); crossArch {
 		return s.maintainLogicalStandby(ctx, primary, primaryArch)
@@ -1030,7 +1030,7 @@ func (s *Supervisor) maintainStandby(ctx context.Context, primary lease.WriterLe
 	role := s.currentRole()
 	primaryArch := LeaseArch(primary)
 
-	// Demoted former primary on the SAME architecture MUST run pg_rewind against
+	// Demoted former primary on the SAME architecture MUST run sql_rewind against
 	// the new Quasar lease holder before rejoining as a physical standby.
 	if role == RoleDemoted {
 		return s.rejoinDemotedAsStandby(ctx, primary)
@@ -1079,7 +1079,7 @@ func (s *Supervisor) maintainStandby(ctx context.Context, primary lease.WriterLe
 }
 
 // maintainLogicalStandby runs cross-architecture PostgreSQL 19.0 logical standby mode.
-// It strictly forbids pg_basebackup, pg_rewind, standby.signal, and primary_conninfo,
+// It strictly forbids sql_basebackup, sql_rewind, standby.signal, and primary_conninfo,
 // keeps default_transaction_read_only = on for non-replication clients while logical
 // apply workers stream changes over Pure-PQ TLS 1.3, periodically refreshes sequences,
 // and tracks LogicalLagBytes.
@@ -1097,7 +1097,7 @@ func (s *Supervisor) maintainLogicalStandby(ctx context.Context, primary lease.W
 	s.mu.RUnlock()
 
 	if needConfig {
-		s.logger.Info("cross-architecture primary detected; entering logical standby mode (physical streaming/pg_rewind refused)",
+		s.logger.Info("cross-architecture primary detected; entering logical standby mode (physical streaming/sql_rewind refused)",
 			"node", s.cfg.NodeID, "local_arch", s.cfg.Arch, "primary", primary.Node, "primary_arch", primaryArch)
 
 		// Guarantee no standby.signal / primary_conninfo exists before starting local PG.
@@ -1170,17 +1170,17 @@ func (s *Supervisor) maintainLogicalStandby(ctx context.Context, primary lease.W
 	return nil
 }
 
-// rejoinDemotedAsStandby stops local Hanzo SQL (`sqld`), runs sql-rewind against the new authoritative
+// rejoinDemotedAsStandby stops local Hanzo SQL (`sqld`), runs sql_rewind against the new authoritative
 // Quasar primary, writes standby.signal + primary_conninfo, and restarts as a read-only standby.
 // Strictly refuses cross-architecture physical rewind fail-closed.
 func (s *Supervisor) rejoinDemotedAsStandby(ctx context.Context, primary lease.WriterLease) error {
 	if crossArch, primaryArch := s.isCrossArchPrimary(primary); crossArch {
-		err := fmt.Errorf("%w: refusing pg_rewind from primary %s (%s) onto local %s (%s)",
+		err := fmt.Errorf("%w: refusing sql_rewind from primary %s (%s) onto local %s (%s)",
 			ErrCrossArchPhysicalForbidden, primary.Node, primaryArch, s.cfg.NodeID, s.cfg.Arch)
 		s.setLastError(err)
 		return err
 	}
-	s.logger.Info("rejoining demoted primary via sql-rewind",
+	s.logger.Info("rejoining demoted primary via sql_rewind",
 		"node", s.cfg.NodeID, "new_primary", primary.Node, "new_primary_addr", primary.Addr, "epoch", primary.Epoch)
 
 	if s.proc.IsRunning() {
@@ -1193,7 +1193,7 @@ func (s *Supervisor) rejoinDemotedAsStandby(ctx context.Context, primary lease.W
 	sourceConnInfo := s.buildRewindSourceConnInfo(primary.Addr)
 	if err := s.proc.Rewind(ctx, sourceConnInfo); err != nil {
 		s.setLastError(err)
-		return fmt.Errorf("sqlha: sql-rewind against %s: %w", primary.Node, err)
+		return fmt.Errorf("sqlha: sql_rewind against %s: %w", primary.Node, err)
 	}
 
 	replConnInfo := s.buildReplicationConnInfo(primary.Addr)
@@ -1223,7 +1223,7 @@ func (s *Supervisor) rejoinDemotedAsStandby(ctx context.Context, primary lease.W
 
 // handleExpiredLease participates in highest-LSN candidate selection and Quasar CAS takeover
 // ONLY when QUASAR_TAKEOVER=1. It strictly acquires the Quasar CAS lease BEFORE promoting
-// either a physical standby (sql-ctl promote) or a cross-architecture logical standby
+// either a physical standby (sql_ctl promote) or a cross-architecture logical standby
 // (sync sequences, disable/drop inbound subscriptions, enable writes).
 func (s *Supervisor) handleExpiredLease(ctx context.Context, rec lease.Record, now time.Time) error {
 	if !s.cfg.Takeover {
@@ -1390,7 +1390,7 @@ func (s *Supervisor) handleExpiredLease(ctx context.Context, rec lease.Record, n
 	} else if inRecovery {
 		if err := s.proc.Promote(ctx); err != nil {
 			s.setLastError(err)
-			return fmt.Errorf("sqlha: sql-ctl promote failed after lease win: %w", err)
+			return fmt.Errorf("sqlha: sql_ctl promote failed after lease win: %w", err)
 		}
 	}
 	if err := s.proc.ClearStandby(ctx); err != nil {

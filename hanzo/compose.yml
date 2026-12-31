@@ -14,7 +14,7 @@ services:
       SQL_PASSWORD: ${SQL_PASSWORD:-hanzo_dev}
       SQL_DATA: /var/lib/hanzo-sql/data/sqldata
     healthcheck:
-      test: ["CMD-SHELL", "sql-isready -U ${SQL_USER:-hanzo} -d ${SQL_DB:-hanzo}"]
+      test: ["CMD-SHELL", "sql_isready -U ${SQL_USER:-hanzo} -d ${SQL_DB:-hanzo}"]
       interval: 10s
       timeout: 5s
       retries: 5

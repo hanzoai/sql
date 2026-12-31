@@ -35,12 +35,12 @@ func findLocalSQL19AndZapFDW(t *testing.T) (sqlBinDir, zapLibDir string) {
 	if kemOut, kerr := exec.Command("openssl", "list", "-kem-algorithms").Output(); kerr != nil || !strings.Contains(string(kemOut), "MLKEM1024") {
 		t.Skip("host OpenSSL lacks MLKEM1024 (OpenSSL 3.5+ required); skipping live C zap_fdw Pure-PQ test")
 	}
-	sqlCfg, err := exec.LookPath("sql-config")
+	sqlCfg, err := exec.LookPath("sql_config")
 	if err != nil {
 		sqlCfg, err = exec.LookPath("pg_config")
 	}
 	if err != nil {
-		t.Skip("sql-config not found; skipping live zap_fdw Pure-PQ mTLS test")
+		t.Skip("sql_config not found; skipping live zap_fdw Pure-PQ mTLS test")
 	}
 	verOut, err := exec.Command(sqlCfg, "--version").Output()
 	if err != nil {
@@ -100,13 +100,13 @@ func TestZapFDW_PurePQmTLS_BinarySQL_E2E(t *testing.T) {
 	zapPort := pickFreePort(t)
 	zapAddr := fmt.Sprintf("127.0.0.1:%d", zapPort)
 
-	initBin := filepath.Join(sqlBinDir, "sql-initdb")
+	initBin := filepath.Join(sqlBinDir, "sql_initdb")
 	if _, err := os.Stat(initBin); err != nil {
 		initBin = filepath.Join(sqlBinDir, "initdb")
 	}
 	initCmd := exec.Command(initBin, "--no-sync", "-D", dataDir, "-U", "sql")
 	if out, err := initCmd.CombinedOutput(); err != nil {
-		t.Fatalf("sql-initdb failed: %v\n%s", err, string(out))
+		t.Fatalf("sql_initdb failed: %v\n%s", err, string(out))
 	}
 
 	// Bootstrap the test login before any listener can bind. No credentials
@@ -150,7 +150,7 @@ zap.tx_workers = 2
 	_ = f.Close()
 
 	logFile := filepath.Join(workDir, "sql.log")
-	sqlCtl := filepath.Join(sqlBinDir, "sql-ctl")
+	sqlCtl := filepath.Join(sqlBinDir, "sql_ctl")
 	if _, err := os.Stat(sqlCtl); err != nil {
 		sqlCtl = filepath.Join(sqlBinDir, "pg_ctl")
 	}
@@ -165,7 +165,7 @@ zap.tx_workers = 2
 	)
 	if out, err := startCmd.CombinedOutput(); err != nil {
 		logBytes, _ := os.ReadFile(logFile)
-		t.Fatalf("sql-ctl start failed: %v\n%s\nsql.log:\n%s", err, string(out), string(logBytes))
+		t.Fatalf("sql_ctl start failed: %v\n%s\nsql.log:\n%s", err, string(out), string(logBytes))
 	}
 	t.Cleanup(func() {
 		_ = exec.Command(sqlCtl, "-D", dataDir, "-m", "immediate", "stop").Run()

@@ -8,6 +8,13 @@
 #
 # No deploy:. universe pins the live tag.
 version: 19.0.5
+test:
+  - name: Hanzo SQL failover and replication
+    run: |
+      set -eu
+      bash scripts/verify-no-upstream-postgres.sh
+      cd cmd/sqlha
+      GOWORK=off go test -race -p 2 -mod=readonly -count=1 ./...
 images:
   - name: sql
     context: .
