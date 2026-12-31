@@ -3,11 +3,25 @@
 name: Portable
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
   workflow_dispatch:
+permissions:
+  contents: read
+
 jobs:
+  supervisor:
+    if: github.event_name == 'push' && github.ref != 'refs/heads/main'
+    runs-on: [linux-amd64]
+    timeout-minutes: 15
+    steps:
+      - run: git init -q .
+      - run: git fetch -q --no-tags --depth=1 https://factory.hanzo.ai/hanzoai/sql.git "$GITHUB_SHA"
+      - run: git checkout -q --detach "$GITHUB_SHA"
+      - run: make test-ha
+
   write:
+    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     name: write on ${{ matrix.arch }}
     runs-on: ["linux-${{ matrix.arch }}"]
     timeout-minutes: 30
@@ -16,8 +30,9 @@ jobs:
       matrix:
         arch: [amd64, arm64]
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
+      - run: git init -q .
+      - run: git fetch -q --no-tags --depth=1 https://factory.hanzo.ai/hanzoai/sql.git "$GITHUB_SHA"
+      - run: git checkout -q --detach "$GITHUB_SHA"
       - name: Build the server
         run: |
           set -euo pipefail
@@ -54,8 +69,9 @@ jobs:
           - { arch: amd64, from: arm64 }
           - { arch: arm64, from: amd64 }
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
+      - run: git init -q .
+      - run: git fetch -q --no-tags --depth=1 https://factory.hanzo.ai/hanzoai/sql.git "$GITHUB_SHA"
+      - run: git checkout -q --detach "$GITHUB_SHA"
       - uses: actions/download-artifact@v3
         with: { name: "portable-${{ matrix.arch }}", path: here }
       - uses: actions/download-artifact@v3

@@ -28,3 +28,8 @@ test: run
 clean:
 	-docker stop hanzo-sql 2>/dev/null
 	-docker rm hanzo-sql 2>/dev/null
+
+.PHONY: test-ha
+test-ha:
+	GOWORK=off go -C cmd/sqlha test -race -p 2 -mod=readonly -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+	GOWORK=off go -C cmd/sqlha tool cover -func=coverage.out

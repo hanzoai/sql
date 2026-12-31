@@ -33,7 +33,11 @@ type mockLogicalReplController struct {
 	refreshSeqCalls    int
 	promoteCalls       int
 	lagBytes           int64
-	receivedLSN        string
+	appliedLSN         string
+	progressErr        error
+	checkErr           error
+	promoteErr         error
+	refreshErr         error
 	activeSubs         int
 	events             []string
 	onPromote          func()
@@ -44,7 +48,7 @@ func newMockLogicalRepl(cfg Config, dbs []string) *mockLogicalReplController {
 		cfg:          cfg,
 		pubDatabases: append([]string(nil), dbs...),
 		subDatabases: append([]string(nil), dbs...),
-		receivedLSN:  "0/20000000",
+		appliedLSN:   "0/20000000",
 		activeSubs:   len(dbs),
 	}
 }
@@ -78,7 +82,7 @@ func (m *mockLogicalReplController) RefreshSequences(_ context.Context) error {
 	defer m.mu.Unlock()
 	m.refreshSeqCalls++
 	m.events = append(m.events, "refresh_sequences")
-	return nil
+	return m.refreshErr
 }
 
 func (m *mockLogicalReplController) LogicalLag(_ context.Context) (LogicalStatus, error) {
@@ -86,13 +90,17 @@ func (m *mockLogicalReplController) LogicalLag(_ context.Context) (LogicalStatus
 	defer m.mu.Unlock()
 	return LogicalStatus{
 		LagBytes:            m.lagBytes,
-		ReceivedLSN:         m.receivedLSN,
+		AppliedLSN:          m.appliedLSN,
 		ActiveSubscriptions: m.activeSubs,
 		Databases:           append([]string(nil), m.subDatabases...),
-	}, nil
+	}, m.progressErr
 }
 
-func (m *mockLogicalReplController) PromoteLogicalStandby(_ context.Context) error {
+func (m *mockLogicalReplController) CheckLogicalStandby(context.Context, []string) error {
+	return m.checkErr
+}
+
+func (m *mockLogicalReplController) PromoteLogicalStandby(context.Context, []string) error {
 	m.mu.Lock()
 	m.promoteCalls++
 	m.activeSubs = 0
@@ -103,7 +111,7 @@ func (m *mockLogicalReplController) PromoteLogicalStandby(_ context.Context) err
 	if cb != nil {
 		cb()
 	}
-	return nil
+	return m.promoteErr
 }
 
 func TestNormalizeArchAndCrossArchDetection(t *testing.T) {
@@ -211,7 +219,7 @@ func TestCrossArchFollowerRefusesPhysicalAndUsesLogicalStandby(t *testing.T) {
 			proc := &mockProcessController{}
 			lr := newMockLogicalRepl(cfg, []string{"postgres", "hanzo", "analytics"})
 			lr.lagBytes = 4096
-			lr.receivedLSN = "0/45000000"
+			lr.appliedLSN = "0/45000000"
 
 			sup, err := NewSupervisor(cfg, store, pg, proc, SupervisorOptions{
 				LogicalRepl: lr,
@@ -423,7 +431,7 @@ func TestMixedArchClusterCoexistenceAndLogicalStandbyPromotion(t *testing.T) {
 	pgAmd := newMockSQL(false, "0/0")
 	procAmd := &mockProcessController{}
 	lrAmd := newMockLogicalRepl(cfgAmd, []string{"postgres", "hanzo"})
-	lrAmd.receivedLSN = "0/30000000"
+	lrAmd.appliedLSN = "0/30000000"
 	lrAmd.onPromote = func() {
 		// Verify Quasar CAS ALREADY committed epoch 2 owned by sql-evo-amd64 with arch=amd64
 		// BEFORE logical standby drops subscriptions!
@@ -542,7 +550,7 @@ func TestArchAwareCandidateDiscovery(t *testing.T) {
 	pg := newMockSQL(false, "0/0")
 	proc := &mockProcessController{}
 	lr := newMockLogicalRepl(cfg, []string{"postgres"})
-	lr.receivedLSN = "0/50000000"
+	lr.appliedLSN = "0/50000000"
 
 	candProv := &mockArchCandidateProvider{
 		timeline: 1,
@@ -647,7 +655,7 @@ func TestReverseCrossArchPromotionAmd64PrimaryToArm64LogicalStandby(t *testing.T
 	pgArm := newMockSQL(false, "0/0")
 	procArm := &mockProcessController{}
 	lrArm := newMockLogicalRepl(cfgArm, []string{"postgres", "hanzo"})
-	lrArm.receivedLSN = "0/60000000"
+	lrArm.appliedLSN = "0/60000000"
 	supArm, err := NewSupervisor(cfgArm, store, pgArm, procArm, SupervisorOptions{
 		LogicalRepl: lrArm,
 		Now:         func() time.Time { return now },

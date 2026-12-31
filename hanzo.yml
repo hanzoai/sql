@@ -13,8 +13,7 @@ test:
     run: |
       set -eu
       bash scripts/verify-no-upstream-postgres.sh
-      cd cmd/sqlha
-      GOWORK=off go test -race -p 2 -mod=readonly -count=1 ./...
+      make test-ha
 images:
   - name: sql
     context: .

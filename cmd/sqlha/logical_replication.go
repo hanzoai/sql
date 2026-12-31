@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"hanzo.ai/ha/adapters"
 )
 
 const (
@@ -51,7 +54,7 @@ var (
 // cross-architecture logical standby.
 type LogicalStatus struct {
 	LagBytes            int64
-	ReceivedLSN         string
+	AppliedLSN          string
 	ActiveSubscriptions int
 	Databases           []string
 }
@@ -72,13 +75,15 @@ type LogicalReplicationController interface {
 	// logical standby subscriptions.
 	RefreshSequences(ctx context.Context) error
 
-	// LogicalLag reports aggregate logical replication lag in bytes and latest received LSN
-	// from pg_stat_subscription.
+	// LogicalLag reports the slowest durable origin and the largest observed gap.
+	// Unknown progress has lag -1 and no applied LSN.
 	LogicalLag(ctx context.Context) (LogicalStatus, error)
 
-	// PromoteLogicalStandby performs final best-effort sequence sync and cleanly disables
-	// and drops all inbound logical subscriptions so the node can take writes as primary.
-	PromoteLogicalStandby(ctx context.Context) error
+	// CheckLogicalStandby verifies initial copy and sequence readiness before a lease bid.
+	CheckLogicalStandby(ctx context.Context, databases []string) error
+
+	// PromoteLogicalStandby detaches the checked subscriptions after winning the lease.
+	PromoteLogicalStandby(ctx context.Context, databases []string) error
 }
 
 // ValidatePGIdentifier validates a lowercase PostgreSQL identifier (publication/subscription name).
@@ -154,6 +159,14 @@ func quotePGIdent(ident string) string {
 
 func quotePGLiteral(lit string) string {
 	return `'` + strings.ReplaceAll(lit, `'`, `''`) + `'`
+}
+
+// Slots share one namespace on the publisher. Two subscribers must never
+// consume the same slot, even when their local subscription names match.
+// Hash the full names before PostgreSQL folds or truncates identifiers.
+func logicalSlotName(pubName, dbName, nodeID string) string {
+	sum := sha256.Sum256([]byte(pubName + "\x00" + dbName + "\x00" + nodeID))
+	return fmt.Sprintf("hanzo_lr_%x", sum[:16])
 }
 
 func logicalSubscriptionName(pubName, dbName string) string {
@@ -398,25 +411,27 @@ func (c *pgLogicalReplicationController) EnsureStandbySubscriptions(ctx context.
 		}
 
 		var existingConn string
-		var enabled bool
+		var enabled, managed bool
 		err = db.QueryRowContext(ctx, `
-			SELECT s.subconninfo, s.subenabled
+			SELECT s.subconninfo, s.subenabled, s.subpublications = ARRAY[$2]::text[]
 			FROM pg_subscription s
 			JOIN pg_database d ON d.oid = s.subdbid
 			WHERE d.datname = current_database() AND s.subname = $1
-		`, subName).Scan(&existingConn, &enabled)
+		`, subName, pubName).Scan(&existingConn, &enabled, &managed)
 
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			createSQL := fmt.Sprintf(
-				"CREATE SUBSCRIPTION %s CONNECTION %s PUBLICATION %s WITH (copy_data = true, create_slot = true, enabled = true, streaming = parallel)",
-				subIdent, quotePGLiteral(connInfo), pubIdent,
+				"CREATE SUBSCRIPTION %s CONNECTION %s PUBLICATION %s WITH (slot_name = %s, copy_data = true, create_slot = true, enabled = true, streaming = parallel)",
+				subIdent, quotePGLiteral(connInfo), pubIdent, quotePGLiteral(logicalSlotName(pubName, dbName, c.cfg.NodeID)),
 			)
 			if _, err := db.ExecContext(ctx, createSQL); err != nil {
 				return nil, fmt.Errorf("sqlha/lr: create subscription %q in %q: %w", subName, dbName, err)
 			}
 		case err != nil:
 			return nil, fmt.Errorf("sqlha/lr: query subscription %q in %q: %w", subName, dbName, err)
+		case !managed:
+			return nil, fmt.Errorf("sqlha/lr: subscription name already in use in %q", dbName)
 		default:
 			if existingConn != connInfo {
 				alterConnSQL := fmt.Sprintf("ALTER SUBSCRIPTION %s CONNECTION %s", subIdent, quotePGLiteral(connInfo))
@@ -452,9 +467,9 @@ func (c *pgLogicalReplicationController) listManagedSubscriptions(ctx context.Co
 		SELECT d.datname, s.subname
 		FROM pg_subscription s
 		JOIN pg_database d ON d.oid = s.subdbid
-		WHERE s.subname LIKE $1
+		WHERE s.subpublications = ARRAY[$1]::text[]
 		ORDER BY d.datname, s.subname
-	`, c.pubName+"_%")
+	`, c.pubName)
 	if err != nil {
 		return nil, fmt.Errorf("sqlha/lr: list subscriptions: %w", err)
 	}
@@ -465,7 +480,9 @@ func (c *pgLogicalReplicationController) listManagedSubscriptions(ctx context.Co
 		if err := rows.Scan(&m.DBName, &m.SubName); err != nil {
 			return nil, err
 		}
-		subs = append(subs, m)
+		if m.SubName == logicalSubscriptionName(c.pubName, m.DBName) {
+			subs = append(subs, m)
+		}
 	}
 	return subs, rows.Err()
 }
@@ -489,47 +506,123 @@ func (c *pgLogicalReplicationController) RefreshSequences(ctx context.Context) e
 	return errors.Join(errs...)
 }
 
-func (c *pgLogicalReplicationController) LogicalLag(ctx context.Context) (LogicalStatus, error) {
-	adminDB, err := c.getDB(c.cfg.DB)
-	if err != nil {
-		return LogicalStatus{}, err
-	}
-	var active int
-	var lagBytes int64
-	var receivedLSN string
-	err = adminDB.QueryRowContext(ctx, `
-		SELECT
-			COALESCE(COUNT(DISTINCT subname) FILTER (WHERE pid IS NOT NULL), 0)::integer,
-			COALESCE(SUM(GREATEST(0, COALESCE(pg_wal_lsn_diff(received_lsn, latest_end_lsn), 0)))::bigint, 0),
-			COALESCE(MAX(GREATEST(COALESCE(latest_end_lsn, '0/0'::pg_lsn), COALESCE(received_lsn, '0/0'::pg_lsn)))::text, '0/0')
-		FROM pg_stat_subscription
-		WHERE subname LIKE $1
-		  AND relid IS NULL
-	`, c.pubName+"_%").Scan(&active, &lagBytes, &receivedLSN)
-	if err != nil {
-		return LogicalStatus{}, fmt.Errorf("sqlha/lr: query pg_stat_subscription lag: %w", err)
-	}
-	subs, _ := c.listManagedSubscriptions(ctx)
-	var dbs []string
-	seen := make(map[string]struct{}, len(subs))
-	for _, s := range subs {
-		if _, ok := seen[s.DBName]; !ok {
-			seen[s.DBName] = struct{}{}
-			dbs = append(dbs, s.DBName)
-		}
-	}
-	return LogicalStatus{
-		LagBytes:            lagBytes,
-		ReceivedLSN:         receivedLSN,
-		ActiveSubscriptions: active,
-		Databases:           dbs,
-	}, nil
+// The receiver can advance ahead of replay. An origin is usable only after
+// its local commit is flushed. A missing subscription must leave a row.
+const logicalProgressSQL = `
+	SELECT d.datname, COALESCE(s.subname::text, ''),
+	       CASE WHEN s.subenabled AND s.subslotname IS NOT NULL
+	                  AND s.subskiplsn = '0/0'::pg_lsn
+	                  AND a.pid IS NOT NULL AND a.received_lsn IS NOT NULL AND a.latest_end_lsn IS NOT NULL
+	                  AND a.last_msg_receipt_time BETWEEN statement_timestamp() - interval '30 seconds' AND statement_timestamp()
+	                  AND o.remote_lsn > '0/0'::pg_lsn AND o.local_lsn > '0/0'::pg_lsn
+	                  AND o.local_lsn <= pg_current_wal_flush_lsn()
+	                  AND NOT EXISTS (SELECT FROM pg_catalog.pg_stat_subscription t
+	                                  WHERE t.subid = s.oid AND t.relid IS NOT NULL)
+	            THEN o.remote_lsn::text ELSE '' END,
+	       GREATEST(0, GREATEST(a.received_lsn, a.latest_end_lsn) - o.remote_lsn)::bigint
+	FROM pg_catalog.pg_database d
+	LEFT JOIN pg_catalog.pg_subscription s ON s.subdbid = d.oid AND s.subpublications = ARRAY[$1]::text[]
+	LEFT JOIN pg_catalog.pg_stat_subscription a ON a.subid = s.oid AND a.worker_type = 'apply'
+	LEFT JOIN pg_catalog.pg_replication_origin_status o ON o.external_id = 'pg_' || s.oid::text
+	WHERE NOT d.datistemplate AND d.datallowconn
+	ORDER BY d.datname, s.subname`
+
+type logicalProgress struct {
+	database, subscription, applied string
+	gap                             int64
 }
 
-func (c *pgLogicalReplicationController) PromoteLogicalStandby(ctx context.Context) error {
+func summarizeProgress(pub string, rows []logicalProgress) LogicalStatus {
+	status := LogicalStatus{LagBytes: -1}
+	var slowest uint64
+	for _, row := range rows {
+		if row.database == "" || len(status.Databases) > 0 && status.Databases[len(status.Databases)-1] == row.database {
+			return LogicalStatus{LagBytes: -1}
+		}
+		status.Databases = append(status.Databases, row.database)
+		lsn, err := adapters.ParsePGWALSN(row.applied)
+		if err != nil || lsn == 0 || row.gap < 0 || row.subscription != logicalSubscriptionName(pub, row.database) {
+			continue
+		}
+		status.ActiveSubscriptions++
+		if slowest == 0 || lsn < slowest {
+			slowest, status.AppliedLSN = lsn, row.applied
+		}
+		status.LagBytes = max(status.LagBytes, row.gap)
+	}
+	if status.ActiveSubscriptions != len(rows) {
+		status.AppliedLSN, status.LagBytes = "", -1
+	}
+	return status
+}
+
+func (c *pgLogicalReplicationController) LogicalLag(ctx context.Context) (LogicalStatus, error) {
+	db, err := c.getDB(c.cfg.DB)
+	if err != nil {
+		return LogicalStatus{LagBytes: -1}, err
+	}
+	rows, err := db.QueryContext(ctx, logicalProgressSQL, c.pubName)
+	if err != nil {
+		return LogicalStatus{LagBytes: -1}, fmt.Errorf("sqlha/lr: read apply progress: %w", err)
+	}
+	defer rows.Close()
+	var progress []logicalProgress
+	for rows.Next() {
+		var p logicalProgress
+		if err := rows.Scan(&p.database, &p.subscription, &p.applied, &p.gap); err != nil {
+			return LogicalStatus{LagBytes: -1}, err
+		}
+		progress = append(progress, p)
+	}
+	if err := rows.Err(); err != nil {
+		return LogicalStatus{LagBytes: -1}, err
+	}
+	return summarizeProgress(c.pubName, progress), nil
+}
+
+// pg_subscription_rel belongs to one database. Check every database before
+// detaching any of them, including copies waiting for a worker.
+func (c *pgLogicalReplicationController) CheckLogicalStandby(ctx context.Context, databases []string) error {
+	if len(databases) == 0 {
+		return errors.New("sqlha/lr: no databases to validate")
+	}
+	for _, name := range databases {
+		db, err := c.getDB(name)
+		if err != nil {
+			return err
+		}
+		var ready bool
+		err = db.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT FROM pg_catalog.pg_subscription s
+				JOIN pg_catalog.pg_database d ON d.oid = s.subdbid
+				WHERE d.datname = current_database() AND s.subname = $1 AND s.subenabled
+				  AND s.subpublications = ARRAY[$2]::text[]
+				  AND NOT EXISTS (SELECT FROM pg_catalog.pg_subscription_rel r
+				                  WHERE r.srsubid = s.oid AND r.srsubstate <> 'r')
+			)`, logicalSubscriptionName(c.pubName, name), c.pubName).Scan(&ready)
+		if err != nil {
+			return fmt.Errorf("sqlha/lr: check subscription in %q: %w", name, err)
+		}
+		if !ready {
+			return fmt.Errorf("sqlha/lr: subscription in %q is missing or still copying", name)
+		}
+	}
+	return nil
+}
+
+func (c *pgLogicalReplicationController) PromoteLogicalStandby(ctx context.Context, databases []string) error {
 	subs, err := c.listManagedSubscriptions(ctx)
 	if err != nil {
 		return err
+	}
+	if len(subs) == 0 || len(subs) != len(databases) {
+		return errors.New("sqlha/lr: subscription count changed before promotion")
+	}
+	for i, sub := range subs {
+		if sub.DBName != databases[i] {
+			return errors.New("sqlha/lr: database set changed before promotion")
+		}
 	}
 	for _, sub := range subs {
 		db, err := c.getDB(sub.DBName)
@@ -537,14 +630,6 @@ func (c *pgLogicalReplicationController) PromoteLogicalStandby(ctx context.Conte
 			return fmt.Errorf("sqlha/lr: connect %q for promote: %w", sub.DBName, err)
 		}
 		subIdent := quotePGIdent(sub.SubName)
-		// Best-effort final sequence refresh if the old primary is still reachable.
-		refreshCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		if _, rerr := db.ExecContext(refreshCtx, fmt.Sprintf("ALTER SUBSCRIPTION %s REFRESH SEQUENCES", subIdent)); rerr != nil {
-			c.logger.Warn("best-effort final sequence refresh skipped during logical promotion",
-				"db", sub.DBName, "sub", sub.SubName, "err", rerr)
-		}
-		cancel()
-
 		if _, err := db.ExecContext(ctx, fmt.Sprintf("ALTER SUBSCRIPTION %s DISABLE", subIdent)); err != nil {
 			return fmt.Errorf("sqlha/lr: disable subscription %s.%s: %w", sub.DBName, sub.SubName, err)
 		}

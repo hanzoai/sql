@@ -17,6 +17,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -657,7 +658,7 @@ func (s *Supervisor) Status() SupervisorStatus {
 		AdvertiseAddr:        s.cfg.AdvertiseAddr,
 		Role:                 s.role,
 		ReplicationMode:      s.replicationMode,
-		WriteAuthorized:      s.writeAuthorized,
+		WriteAuthorized:      s.writeAuthorized && s.hasLease && s.activeLease.Node == s.cfg.NodeID && s.activeLease.Epoch == s.fencedEpoch && s.now().Before(s.activeLease.ExpiresAt),
 		Epoch:                s.highWaterEpoch,
 		FencedEpoch:          s.fencedEpoch,
 		FollowingPrimary:     s.followingPrimary,
@@ -709,8 +710,8 @@ func (s *Supervisor) Run(ctx context.Context) error {
 
 // ReconcileOnce performs a single deterministic, fail-closed Quasar HA reconciliation cycle.
 func (s *Supervisor) ReconcileOnce(ctx context.Context) error {
-	now := s.now().UTC()
 	rec, err := s.store.Get(ctx, s.cfg.LeaseKey)
+	now := s.now().UTC()
 	if err != nil {
 		// FAIL CLOSED on Quasar consensus / quorum loss.
 		s.setLastError(err)
@@ -723,6 +724,12 @@ func (s *Supervisor) ReconcileOnce(ctx context.Context) error {
 	}
 
 	if !rec.Exists {
+		if s.getHighWaterEpoch() != 0 {
+			if s.currentRole() == RolePrimary {
+				_ = s.demoteFailClosed(ctx, "writer record disappeared")
+			}
+			return fmt.Errorf("%w: observed writer record disappeared", lease.ErrStaleEpoch)
+		}
 		return s.handleBootstrap(ctx, now)
 	}
 
@@ -742,6 +749,12 @@ func (s *Supervisor) ReconcileOnce(ctx context.Context) error {
 
 	// Case 1: We are the recorded lease owner.
 	if cur.Node == s.cfg.NodeID {
+		s.mu.RLock()
+		pending := s.replicationMode == ReplicationModeLogical
+		s.mu.RUnlock()
+		if pending {
+			return errors.New("sqlha/lr: incomplete takeover, keep subscription owner fenced")
+		}
 		if expired {
 			// Our lease expired; fail-closed demote before attempting any fresh CAS re-acquisition.
 			if s.currentRole() == RolePrimary {
@@ -772,6 +785,25 @@ func (s *Supervisor) ReconcileOnce(ctx context.Context) error {
 	return s.handleExpiredLease(ctx, rec, now)
 }
 
+// A positive response alone cannot authorize a write. It must identify the
+// exact new grant and arrive before that grant expires.
+func (s *Supervisor) confirmGrant(rec lease.Record, previous int64, want lease.WriterLease) error {
+	got := rec.Lease
+	if !rec.Exists || rec.ModRev <= previous || got.Key != want.Key || got.Node != want.Node ||
+		got.Epoch != want.Epoch || got.Addr != want.Addr || got.Payload != want.Payload ||
+		got.TTLSec != want.TTLSec || !got.UpdatedAt.Equal(want.UpdatedAt) || !got.ExpiresAt.Equal(want.ExpiresAt) {
+		return fmt.Errorf("%w: inconsistent grant for epoch %d", lease.ErrStaleEpoch, want.Epoch)
+	}
+	return s.checkDeadline(got)
+}
+
+func (s *Supervisor) checkDeadline(wl lease.WriterLease) error {
+	if !s.now().Before(wl.ExpiresAt) {
+		return fmt.Errorf("%w: epoch %d expired before write authorization", lease.ErrNotLeaseHolder, wl.Epoch)
+	}
+	return nil
+}
+
 func (s *Supervisor) handleBootstrap(ctx context.Context, now time.Time) error {
 	nextEpoch := s.getHighWaterEpoch() + 1
 	wl := lease.WriterLease{
@@ -796,9 +828,12 @@ func (s *Supervisor) handleBootstrap(ctx context.Context, now time.Time) error {
 			if latest.Lease.Node != s.cfg.NodeID {
 				return s.maintainStandby(ctx, latest.Lease)
 			}
-			return s.maintainPrimary(ctx, latest, now)
+			return s.maintainPrimary(ctx, latest, s.now().UTC())
 		}
 		return lease.ErrQuorumLost
+	}
+	if err := s.confirmGrant(latest, 0, wl); err != nil {
+		return err
 	}
 
 	if err := s.proc.ClearStandby(ctx); err != nil {
@@ -839,6 +874,10 @@ func (s *Supervisor) handleBootstrap(ctx context.Context, now time.Time) error {
 
 func (s *Supervisor) maintainPrimary(ctx context.Context, rec lease.Record, now time.Time) error {
 	wl := rec.Lease
+	if err := s.checkDeadline(wl); err != nil {
+		_ = s.demoteFailClosed(ctx, "late writer observation")
+		return err
+	}
 
 	// Renew lease when due (or if lease lacks our CPU arch metadata).
 	if now.Sub(wl.UpdatedAt) >= s.cfg.RenewInterval || wl.ExpiresAt.Sub(now) <= s.cfg.LeaseTTL/2 || LeaseArch(wl) != s.cfg.Arch {
@@ -864,6 +903,10 @@ func (s *Supervisor) maintainPrimary(ctx context.Context, rec lease.Record, now 
 			}
 			_ = s.demoteFailClosed(ctx, "lease renew CAS conflict")
 			return fmt.Errorf("%w: lost lease during renewal", lease.ErrNotLeaseHolder)
+		}
+		if err := s.confirmGrant(latest, rec.ModRev, renewed); err != nil {
+			_ = s.demoteFailClosed(ctx, "invalid renewal receipt")
+			return err
 		}
 		wl = renewed
 	}
@@ -906,6 +949,9 @@ func (s *Supervisor) maintainPrimary(ctx context.Context, rec lease.Record, now 
 // the fence epoch for this service, lifts read-only mode, and terminates any stale writers
 // when entering a new epoch.
 func (s *Supervisor) ensurePrimaryFenced(ctx context.Context, wl lease.WriterLease) error {
+	if err := s.checkDeadline(wl); err != nil {
+		return err
+	}
 	s.mu.RLock()
 	alreadyFenced := s.role == RolePrimary && s.fencedEpoch == wl.Epoch && s.writeAuthorized
 	s.mu.RUnlock()
@@ -965,7 +1011,7 @@ func (s *Supervisor) ensurePrimaryFenced(ctx context.Context, wl lease.WriterLea
 			s.logicalDatabases = dbs
 			s.mu.Unlock()
 		}
-		return nil
+		return s.checkDeadline(wl)
 	}
 
 	// Steady-state primary tick: verify fence row has not been superseded.
@@ -978,7 +1024,7 @@ func (s *Supervisor) ensurePrimaryFenced(ctx context.Context, wl lease.WriterLea
 		return fmt.Errorf("%w: db fence drifted to (%d,%s), expected (%d,%s)",
 			lease.ErrStaleEpoch, dbEpoch, dbOwner, wl.Epoch, wl.Node)
 	}
-	return nil
+	return s.checkDeadline(wl)
 }
 
 // demoteFailClosed enforces immediate fail-closed write fencing on quorum loss or lease loss:
@@ -1139,6 +1185,8 @@ func (s *Supervisor) maintainLogicalStandby(ctx context.Context, primary lease.W
 		s.followingPrimary = primary.Node
 		s.followingAddr = primary.Addr
 		s.logicalDatabases = dbs
+		s.lastSeqRefresh = time.Time{}
+		lastSeqRefresh = time.Time{}
 		s.lastErr = ""
 		s.mu.Unlock()
 	}
@@ -1155,19 +1203,61 @@ func (s *Supervisor) maintainLogicalStandby(ctx context.Context, primary lease.W
 		}
 	}
 
-	if st, err := s.logicalRepl.LogicalLag(ctx); err == nil {
+	st, err := s.logicalRepl.LogicalLag(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil || !slices.Equal(st.Databases, s.logicalDatabases) {
+		s.logicalLagBytes, s.logicalSubs, s.replayLSN = -1, 0, ""
+		if err == nil {
+			err = errors.New("sqlha/lr: subscription database set changed")
+		}
+		s.lastErr = err.Error()
+		return err
+	}
+	s.logicalLagBytes = st.LagBytes
+	s.logicalSubs = st.ActiveSubscriptions
+	s.replayLSN = st.AppliedLSN
+	s.lastErr = ""
+	return nil
+}
+
+// The expected database set comes from provisioning. Never shrink it to the
+// set that happened to report progress on the most recent observation.
+func (s *Supervisor) logicalCandidate(ctx context.Context, primary lease.WriterLease) (string, error) {
+	if s.logicalRepl == nil {
+		return "", ErrLogicalReplicationRequired
+	}
+	s.mu.RLock()
+	dbs := slices.Clone(s.logicalDatabases)
+	lastRefresh := s.lastSeqRefresh
+	following := s.followingPrimary == primary.Node && s.followingAddr == primary.Addr
+	s.mu.RUnlock()
+	if len(dbs) == 0 || !following {
+		return "", errors.New("sqlha/lr: missing databases or different publisher")
+	}
+	// SQL 19 resets sequence states to INIT on REFRESH. Reissuing it on
+	// every reconciliation can prevent a slow copy from ever completing.
+	if lastRefresh.Before(primary.ExpiresAt) {
+		started := s.now().UTC()
+		if err := s.logicalRepl.RefreshSequences(ctx); err != nil {
+			return "", fmt.Errorf("sqlha/lr: final sequence refresh: %w", err)
+		}
 		s.mu.Lock()
-		s.logicalLagBytes = st.LagBytes
-		s.logicalSubs = st.ActiveSubscriptions
-		if st.ReceivedLSN != "" {
-			s.replayLSN = st.ReceivedLSN
-		}
-		if len(st.Databases) > 0 {
-			s.logicalDatabases = st.Databases
-		}
+		s.lastSeqRefresh = started
 		s.mu.Unlock()
 	}
-	return nil
+	if err := s.logicalRepl.CheckLogicalStandby(ctx, dbs); err != nil {
+		return "", err
+	}
+	st, err := s.logicalRepl.LogicalLag(ctx)
+	if err != nil {
+		return "", fmt.Errorf("sqlha/lr: check durable replay: %w", err)
+	}
+	lsn, err := adapters.ParsePGWALSN(st.AppliedLSN)
+	if err != nil || lsn == 0 || st.LagBytes != 0 || st.ActiveSubscriptions != len(dbs) || !slices.Equal(st.Databases, dbs) {
+		return "", errors.New("sqlha/lr: incomplete or lagging logical standby")
+	}
+	return st.AppliedLSN, nil
 }
 
 // rejoinDemotedAsStandby stops local Hanzo SQL (`sqld`), runs sql_rewind against the new authoritative
@@ -1241,16 +1331,16 @@ func (s *Supervisor) handleExpiredLease(ctx context.Context, rec lease.Record, n
 		err        error
 	)
 	if wasLogicalStandby {
-		inRecovery = false
-		lsn = "0/0"
-		timeline = 1
-		if s.logicalRepl != nil {
-			if st, lerr := s.logicalRepl.LogicalLag(ctx); lerr == nil && st.ReceivedLSN != "" {
-				lsn = st.ReceivedLSN
-			}
+		lsn, err = s.logicalCandidate(ctx, rec.Lease)
+		if err != nil {
+			s.setLastError(err)
+			return err
 		}
-		if err := s.sqlExec.QueryRowContext(ctx, sqlControlTimelineID).Scan(&timeline); err != nil || timeline == 0 {
-			timeline = 1
+		if err := s.sqlExec.QueryRowContext(ctx, sqlControlTimelineID).Scan(&timeline); err != nil {
+			return fmt.Errorf("sqlha/lr: read standby timeline: %w", err)
+		}
+		if timeline == 0 {
+			return errors.New("sqlha/lr: invalid standby timeline")
 		}
 	} else {
 		inRecovery, lsn, timeline, err = s.readStandbyState(ctx)
@@ -1325,15 +1415,15 @@ func (s *Supervisor) handleExpiredLease(ctx context.Context, rec lease.Record, n
 	healthyPeers := 0
 	var peerNames []string
 	for _, c := range candidates {
-		if c.Member.ID != s.cfg.NodeID && c.Healthy && c.InRecovery {
+		if c.Member.ID != s.cfg.NodeID && c.Healthy && c.InRecovery && c.Synchronous {
 			healthyPeers++
 			peerNames = append(peerNames, c.Member.ID)
 		}
 	}
 	syncCommit := s.isSynchronousCommitEnabled(ctx)
-	nextEpoch := rec.Lease.Epoch + 1
-	if hw := s.getHighWaterEpoch(); nextEpoch <= hw {
-		nextEpoch = hw + 1
+	nextEpoch := max(rec.Lease.Epoch, s.getHighWaterEpoch()) + 1
+	if nextEpoch == 0 {
+		return fmt.Errorf("%w: writer epoch exhausted", lease.ErrStaleEpoch)
 	}
 
 	if _, err := s.durability.Evaluate(
@@ -1378,14 +1468,19 @@ func (s *Supervisor) handleExpiredLease(ctx context.Context, rec lease.Record, n
 		return fmt.Errorf("%w: another standby won Quasar CAS takeover", lease.ErrStaleEpoch)
 	}
 
+	if err := s.confirmGrant(latest, rec.ModRev, nextLease); err != nil {
+		return err
+	}
+
 	// Quasar CAS succeeded — NOW promote local Hanzo SQL standby.
 	if wasLogicalStandby {
-		if s.logicalRepl != nil {
-			if err := s.logicalRepl.PromoteLogicalStandby(ctx); err != nil {
-				_ = s.demoteFailClosed(ctx, "logical standby promotion cleanup failed")
-				s.setLastError(err)
-				return fmt.Errorf("sqlha/lr: promote logical standby after lease win: %w", err)
-			}
+		s.mu.RLock()
+		dbs := slices.Clone(s.logicalDatabases)
+		s.mu.RUnlock()
+		if err := s.logicalRepl.PromoteLogicalStandby(ctx, dbs); err != nil {
+			_ = s.demoteFailClosed(ctx, "logical standby promotion cleanup failed")
+			s.setLastError(err)
+			return fmt.Errorf("sqlha/lr: promote logical standby after lease win: %w", err)
 		}
 	} else if inRecovery {
 		if err := s.proc.Promote(ctx); err != nil {
