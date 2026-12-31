@@ -33,7 +33,13 @@ max_parallel_maintenance_workers = 0
 autovacuum = off
 EOF
   live=$W/live; run "$live" start
-  "$B/pg_basebackup" -h "$sock" -D "$W/base" -c fast -X none --no-manifest
+  # Keep out-of-line values in both the base copy and the subsequent WAL.
+  sql <<'SQL'
+CREATE TABLE chunks (id integer PRIMARY KEY, payload text NOT NULL);
+ALTER TABLE chunks ALTER COLUMN payload SET STORAGE EXTERNAL;
+INSERT INTO chunks SELECT i, repeat(md5(i::text), 512) FROM generate_series(1, 64) i;
+SQL
+  "$B/pg_basebackup" -h "$sock" -D "$W/base" -c fast -X none --manifest-checksums=SHA256
   sql <<'SQL'
 CREATE EXTENSION pageinspect;
 CREATE EXTENSION amcheck;
@@ -73,10 +79,26 @@ CREATE INDEX ON churn USING spgist (t);
 CREATE INDEX ON churn USING hash (t);
 CREATE INDEX ON churn USING gin (t gin_trgm_ops);
 
--- Every value in both tables.
+UPDATE chunks SET payload = reverse(payload) WHERE id % 3 = 0;
+DELETE FROM chunks WHERE id % 5 = 0;
+INSERT INTO chunks SELECT i, repeat(md5(i::text), 512) FROM generate_series(65, 96) i;
+VACUUM (FREEZE, DISABLE_PAGE_SKIPPING) chunks;
+
+CREATE FUNCTION check_heaps() RETURNS void LANGUAGE plpgsql AS $$
+DECLARE fault text;
+BEGIN
+  SELECT format('%s: %s', t.rel, v.msg) INTO fault
+  FROM unnest(ARRAY['still'::regclass, 'churn'::regclass, 'chunks'::regclass]) AS t(rel)
+  CROSS JOIN LATERAL verify_heapam(t.rel, on_error_stop => true, check_toast => true) v
+  LIMIT 1;
+  IF FOUND THEN RAISE 'heap damaged: %', fault; END IF;
+END $$;
+
+-- Include every out-of-line byte in the comparison.
 CREATE FUNCTION rows() RETURNS text LANGUAGE sql AS $$
   SELECT md5(coalesce((SELECT string_agg(s::text, '|' ORDER BY id) FROM still s), '') ||
-             coalesce((SELECT string_agg(c::text, '|' ORDER BY id) FROM churn c), '')) $$;
+             coalesce((SELECT string_agg(c::text, '|' ORDER BY id) FROM churn c), '') ||
+             coalesce((SELECT string_agg(x::text, '|' ORDER BY id) FROM chunks x), '')) $$;
 
 INSERT INTO churn SELECT * FROM still;
 UPDATE churn SET t = reverse(t), f = f * r + id WHERE id % 3 = 0;
@@ -96,33 +118,49 @@ INSERT INTO built (name, def) VALUES
   ('s_brin',  'brin (d)');
 SELECT format('CREATE INDEX %I ON still USING %s', name, def) FROM built ORDER BY name \gexec
 UPDATE built SET sum = pages(name);
+SELECT check_heaps();
 CREATE TABLE said AS SELECT rows() AS rows;
-SELECT pg_switch_wal();
+CHECKPOINT;
 SQL
+  sql -c 'SELECT pg_current_wal_flush_lsn()' >"$W/replay"
+  sql -c 'SELECT pg_switch_wal()'
   run "$live" stop; live=
   rm -rf "$W/live"
   ;;
 check)
+  # A manifest without the required WAL must fail before the server starts.
+  if "$B/pg_verifybackup" --quiet --wal-path="$sock" "$W/base" 2>"$W/missing-wal.log"; then
+    echo 'accepted a base backup without its required WAL' >&2
+    exit 1
+  fi
+  "$B/pg_verifybackup" --quiet --wal-path="$W/wal" "$W/base"
   live=$W/base
   chmod 700 "$live"
   cat >>"$live/postgresql.conf" <<EOF
 archive_mode = off
 restore_command = 'cp $W/wal/%f %p'
 EOF
-  touch "$live/recovery.signal"
+  touch "$live/standby.signal"
   run "$live" start
-  until [ "$(sql -c 'SELECT pg_is_in_recovery()')" = f ]; do sleep 1; done
-  sql <<'SQL'
+  sql -v replay="$(<"$W/replay")" <<'SQL'
 \set VERBOSITY terse
+WAIT FOR LSN :'replay' WITH (MODE 'standby_replay', TIMEOUT '120s');
 DO $$
-DECLARE i record; bad text;
+DECLARE bad text;
 BEGIN
-  IF (SELECT rows FROM said) <> rows() THEN RAISE 'rows differ after replay'; END IF;
-  SELECT string_agg(name, ', ') INTO bad FROM built WHERE sum <> pages(name);
+  IF NOT pg_is_in_recovery() THEN RAISE 'expected a read-only standby'; END IF;
+  IF (SELECT rows FROM said) IS DISTINCT FROM rows() THEN RAISE 'rows differ after replay'; END IF;
+  SELECT string_agg(name, ', ') INTO bad FROM built WHERE sum IS NULL OR sum IS DISTINCT FROM pages(name);
   IF bad IS NOT NULL THEN RAISE 'index pages differ after replay: %', bad; END IF;
-  SELECT string_agg(v::text, '; ') INTO bad FROM pg_class c, verify_heapam(c.oid::regclass) v
-   WHERE c.relname IN ('still', 'churn');
-  IF bad IS NOT NULL THEN RAISE 'heap damaged: %', left(bad, 500); END IF;
+  PERFORM check_heaps();
+END $$;
+
+SELECT pg_promote(true, 60);
+DO $$
+DECLARE i record;
+BEGIN
+  IF pg_is_in_recovery() THEN RAISE 'standby did not promote'; END IF;
+  IF (SELECT rows FROM said) IS DISTINCT FROM rows() THEN RAISE 'rows differ after promotion'; END IF;
   FOR i IN SELECT c.oid::regclass AS r, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam
            WHERE a.amname IN ('btree', 'gin') AND c.relpersistence = 'p' LOOP
     IF i.amname = 'btree' THEN PERFORM bt_index_parent_check(i.r, true, true);
@@ -135,7 +173,7 @@ SELECT format('CREATE INDEX %I ON still USING %s', name || '_here', def) FROM bu
 DO $$
 DECLARE bad text;
 BEGIN
-  SELECT string_agg(name, ', ') INTO bad FROM built WHERE sum <> pages(name || '_here');
+  SELECT string_agg(name, ', ') INTO bad FROM built WHERE sum IS DISTINCT FROM pages(name || '_here');
   IF bad IS NOT NULL THEN RAISE 'index built here differs: %', bad; END IF;
 END $$;
 
@@ -145,7 +183,9 @@ UPDATE churn SET t = t || id WHERE id % 11 = 0;
 VACUUM churn;
 SELECT bt_index_parent_check(indexrelid::regclass, true, true) FROM pg_index i JOIN pg_class c ON c.oid = indexrelid
   JOIN pg_am a ON a.oid = c.relam WHERE indrelid = 'churn'::regclass AND a.amname = 'btree';
-SELECT count(*) || ' heap faults' FROM verify_heapam('churn');
+UPDATE chunks SET payload = payload || id WHERE id % 2 = 0;
+VACUUM (FREEZE, DISABLE_PAGE_SKIPPING) chunks, churn;
+SELECT check_heaps();
 SQL
   run "$live" stop; live=
   "$B/pg_checksums" --check -D "$W/base"

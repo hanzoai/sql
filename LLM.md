@@ -110,9 +110,11 @@ What could differ is what the server computes and then stores in an index, so:
   database made with a libc locale such as `en_US.utf8` is only safe between
   hosts whose C library is the same version: dump and load it to move it over.
 - `.hanzo/workflows/portable.yml` runs `scripts/portable.sh` on real hardware of
-  each architecture. One writes a cluster, the other replays its WAL, compares
-  every row, checks every index against its table, rebuilds the indexes and
-  compares them byte for byte, then takes over as the writer.
+  each architecture. The receiver rejects missing WAL, verifies the backup
+  manifest and waits for the writer's recorded flush LSN on a read-only standby.
+  It checks rows, index pages, heaps and out-of-line values before promotion.
+  After promotion it checks the indexes against their tables, rebuilds and
+  compares them byte for byte, then writes, freezes and checks the heaps again.
 
 `sin`, `exp` and the like come from the C library. Do not index their results
 unless every host has the same C library.
