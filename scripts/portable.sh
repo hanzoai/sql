@@ -9,13 +9,18 @@ set -euo pipefail
 [ $# = 3 ] || { sed -n 2,8p "$0"; exit 2; }
 verb=$1 B=$2 W=$(realpath -m "$3")
 sock=$(mktemp -d) # a unix socket path must be short
-run() { "$B/pg_ctl" -D "$1" -l "$W/log" -w -t 300 -o "-k $sock -c listen_addresses=" "$2"; }
-sql() { "$B/psql" -X -v ON_ERROR_STOP=1 -h "$sock" -d postgres -Atq "$@"; }
+CTL="$B/sql_ctl"; [ -x "$CTL" ] || CTL="$B/pg_ctl"
+SQLCLI="$B/sql"; [ -x "$SQLCLI" ] || SQLCLI="$B/psql"
+INITDB="$B/sql_initdb"; [ -x "$INITDB" ] || INITDB="$B/initdb"
+BASEBACKUP="$B/sql_basebackup"; [ -x "$BASEBACKUP" ] || BASEBACKUP="$B/pg_basebackup"
+CHECKSUMS="$B/sql_checksums"; [ -x "$CHECKSUMS" ] || CHECKSUMS="$B/pg_checksums"
+run() { "$CTL" -D "$1" -l "$W/log" -w -t 300 -o "-k $sock -c listen_addresses=" "$2"; }
+sql() { "$SQLCLI" -X -v ON_ERROR_STOP=1 -h "$sock" -d postgres -Atq "$@"; }
 live=
 finish() {
   status=$?
   [ "$status" = 0 ] || tail -n 40 "$W/log" 2>/dev/null
-  [ -z "$live" ] || "$B/pg_ctl" -D "$live" -m immediate stop >/dev/null 2>&1 || :
+  [ -z "$live" ] || "$CTL" -D "$live" -m immediate stop >/dev/null 2>&1 || :
   rm -rf "$sock"
 }
 trap finish EXIT
@@ -23,7 +28,7 @@ trap finish EXIT
 case $verb in
 write)
   mkdir -p "$W/wal"
-  "$B/initdb" -D "$W/live" --encoding=UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8 \
+  "$INITDB" -D "$W/live" --encoding=UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8 \
     --locale=C.UTF-8 --data-checksums --auth=trust >/dev/null
   cat >>"$W/live/postgresql.conf" <<EOF
 wal_level = replica
@@ -33,7 +38,7 @@ max_parallel_maintenance_workers = 0
 autovacuum = off
 EOF
   live=$W/live; run "$live" start
-  "$B/pg_basebackup" -h "$sock" -D "$W/base" -c fast -X none --no-manifest
+  "$BASEBACKUP" -h "$sock" -D "$W/base" -c fast -X none --no-manifest
   sql <<'SQL'
 CREATE EXTENSION pageinspect;
 CREATE EXTENSION amcheck;
@@ -148,7 +153,7 @@ SELECT bt_index_parent_check(indexrelid::regclass, true, true) FROM pg_index i J
 SELECT count(*) || ' heap faults' FROM verify_heapam('churn');
 SQL
   run "$live" stop; live=
-  "$B/pg_checksums" --check -D "$W/base"
+  "$CHECKSUMS" --check -D "$W/base"
   echo "portable: replayed, identical and writable on $(uname -m)"
   ;;
 *) sed -n 2,8p "$0"; exit 2 ;;

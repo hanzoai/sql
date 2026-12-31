@@ -115,7 +115,7 @@ if [ ! -s "$SQL_DATA/PG_VERSION" ]; then
   temp_server_started=0
   cleanup() {
     if [ "$temp_server_started" -eq 1 ]; then
-      "${SQL_BIN_DIR}/sql-ctl" -D "$SQL_DATA" -m fast -w stop >/dev/null 2>&1 || true
+      "${SQL_BIN_DIR}/sql_ctl" -D "$SQL_DATA" -m fast -w stop >/dev/null 2>&1 || true
     fi
     if [ -n "$pwfile" ] && [ -f "$pwfile" ]; then
       rm -f "$pwfile"
@@ -130,7 +130,7 @@ if [ ! -s "$SQL_DATA/PG_VERSION" ]; then
     init_args+=(--pwfile="$pwfile")
   fi
 
-  "${SQL_BIN_DIR}/sql-initdb" "${init_args[@]}"
+  "${SQL_BIN_DIR}/sql_initdb" "${init_args[@]}"
 
   if [ -n "$pwfile" ] && [ -f "$pwfile" ]; then
     rm -f "$pwfile"
@@ -151,7 +151,7 @@ if [ ! -s "$SQL_DATA/PG_VERSION" ]; then
   done
   ctl_opts+=" -c listen_addresses=''"
 
-  "${SQL_BIN_DIR}/sql-ctl" -D "$SQL_DATA" -o "$ctl_opts" -w start
+  "${SQL_BIN_DIR}/sql_ctl" -D "$SQL_DATA" -o "$ctl_opts" -w start
   temp_server_started=1
 
   if [ "$SQL_DB" != "postgres" ]; then
@@ -202,7 +202,7 @@ if [ ! -s "$SQL_DATA/PG_VERSION" ]; then
     done
   fi
 
-  "${SQL_BIN_DIR}/sql-ctl" -D "$SQL_DATA" -m fast -w stop
+  "${SQL_BIN_DIR}/sql_ctl" -D "$SQL_DATA" -m fast -w stop
   temp_server_started=0
   trap - EXIT
 fi

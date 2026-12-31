@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verify that hanzoai/sql builds 100% from its own Hanzo SQL 19.0 GA C source
-# fork on Ubuntu 26.04 LTS with 100% Hanzo SQL (`sql` / `sqld` / `sql-*`)
+# fork on Ubuntu 26.04 LTS with 100% Hanzo SQL (`sql` / `sqld` / `sql_*`)
 # product branding, canonical `SQL_*` libpq environment variables, ZERO upstream
 # `FROM postgres:*` images, ZERO `FROM debian:*` images, ZERO upstream database
 # apt packages, ZERO documentdb/mongo shims, ZERO external entrypoint
@@ -94,7 +94,7 @@ for var in \
     || fail "src/interfaces/libpq/fe-connect.c missing canonical ${var} support"
 done
 
-echo "==> Checking complete first-class sql / sqld / sql-* CLI suite & runtime paths..."
+echo "==> Checking complete first-class sql / sqld / sql_* CLI suite & runtime paths..."
 
 if grep -Fq -- '--with-extra-version' Dockerfile; then
   fail "Dockerfile must not pass redundant --with-extra-version now that PACKAGE_NAME is Hanzo SQL"
@@ -103,35 +103,36 @@ fi
 for cli in \
   sqld \
   sql \
-  sql-ctl \
-  sql-initdb \
-  sql-rewind \
-  sql-dump \
-  sql-dumpall \
-  sql-restore \
-  sql-basebackup \
-  sql-config \
-  sql-controldata \
-  sql-checksums \
-  sql-resetwal \
-  sql-waldump \
-  sql-walsummary \
-  sql-verifybackup \
-  sql-combinebackup \
-  sql-amcheck \
-  sql-archivecleanup \
-  sql-upgrade \
-  sql-bench \
-  sql-isready \
-  sql-recvlogical \
-  sql-receivewal \
-  sql-createdb \
-  sql-dropdb \
-  sql-createuser \
-  sql-dropuser \
-  sql-vacuumdb \
-  sql-reindexdb \
-  sql-clusterdb; do
+  sql_ctl \
+  sql_initdb \
+  sql_rewind \
+  sql_dump \
+  sql_dumpall \
+  sql_restore \
+  sql_basebackup \
+  sql_config \
+  sql_controldata \
+  sql_checksums \
+  sql_resetwal \
+  sql_waldump \
+  sql_walsummary \
+  sql_verifybackup \
+  sql_combinebackup \
+  sql_amcheck \
+  sql_archivecleanup \
+  sql_upgrade \
+  sql_bench \
+  sql_isready \
+  sql_recvlogical \
+  sql_receivewal \
+  sql_createsubscriber \
+  sql_createdb \
+  sql_dropdb \
+  sql_createuser \
+  sql_dropuser \
+  sql_vacuumdb \
+  sql_reindexdb \
+  sql_clusterdb; do
   grep -Fq ":${cli}" Dockerfile || fail "Dockerfile missing canonical CLI link for ${cli}"
   grep -Fq ":${cli}" GNUmakefile.in || fail "GNUmakefile.in missing canonical CLI link for ${cli}"
 done
@@ -176,6 +177,7 @@ grep -Fq 'ghcr.io/hanzoai/sql:19.0.5' hanzo/compose.yml || fail "hanzo/compose.y
 echo "==> Checking shell script syntax..."
 
 bash -n entrypoint.sh
+bash -n scripts/portable.sh
 sh -n sqlha.sh
 sh -n contrib/zap_fdw/verify-fence.sh
 sh -n contrib/zap_fdw/verify-pq-zap.sh

@@ -6,8 +6,8 @@
 # Usage: verify-pq-zap.sh <sql bin dir> [library dir]
 set -eu
 B=$1 L=${2:-}
-CTL="$B/sql-ctl"; [ -x "$CTL" ] || CTL="$B/pg_ctl"
-INITDB="$B/sql-initdb"; [ -x "$INITDB" ] || INITDB="$B/initdb"
+CTL="$B/sql_ctl"; [ -x "$CTL" ] || CTL="$B/pg_ctl"
+INITDB="$B/sql_initdb"; [ -x "$INITDB" ] || INITDB="$B/initdb"
 SQLCLI="$B/sql"; [ -x "$SQLCLI" ] || SQLCLI="$B/psql"
 w=$(mktemp -d)
 cd "$w"

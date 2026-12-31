@@ -39,7 +39,7 @@ Build the extension and proxy together. Run the Go race suite under
 `cmd/sqlha` and the Hanzo SQL 19 tests in `contrib/zap_fdw/verify-pq-zap.sh`
 and `verify-fence.sh` as an unprivileged user. Run
 `TestZapFDW_PurePQmTLS_BinarySQL_E2E` with the installed extension and
-`sql-config` in PATH. A skipped integration test is incomplete.
+`sql_config` in PATH. A skipped integration test is incomplete.
 
 Before routing traffic to a canary, verify the proxy handshake, a typed
 query, the expected role and database, failed wrong-identity checks and a

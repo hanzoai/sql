@@ -42,36 +42,36 @@ install-world-bin-contrib-recurse: install-world-bin-src-recurse
 HANZO_SQL_CLI_LINKS = \
 	postgres:sqld \
 	psql:sql \
-	pg_ctl:sql-ctl \
-	initdb:sql-initdb \
-	pg_rewind:sql-rewind \
-	pg_dump:sql-dump \
-	pg_dumpall:sql-dumpall \
-	pg_restore:sql-restore \
-	pg_basebackup:sql-basebackup \
-	pg_config:sql-config \
-	pg_controldata:sql-controldata \
-	pg_checksums:sql-checksums \
-	pg_resetwal:sql-resetwal \
-	pg_waldump:sql-waldump \
-	pg_walsummary:sql-walsummary \
-	pg_verifybackup:sql-verifybackup \
-	pg_combinebackup:sql-combinebackup \
-	pg_amcheck:sql-amcheck \
-	pg_archivecleanup:sql-archivecleanup \
-	pg_upgrade:sql-upgrade \
-	pgbench:sql-bench \
-	pg_isready:sql-isready \
-	pg_recvlogical:sql-recvlogical \
-	pg_receivewal:sql-receivewal \
-	pg_createsubscriber:sql-createsubscriber \
-	createdb:sql-createdb \
-	dropdb:sql-dropdb \
-	createuser:sql-createuser \
-	dropuser:sql-dropuser \
-	vacuumdb:sql-vacuumdb \
-	reindexdb:sql-reindexdb \
-	clusterdb:sql-clusterdb
+	pg_ctl:sql_ctl \
+	initdb:sql_initdb \
+	pg_rewind:sql_rewind \
+	pg_dump:sql_dump \
+	pg_dumpall:sql_dumpall \
+	pg_restore:sql_restore \
+	pg_basebackup:sql_basebackup \
+	pg_config:sql_config \
+	pg_controldata:sql_controldata \
+	pg_checksums:sql_checksums \
+	pg_resetwal:sql_resetwal \
+	pg_waldump:sql_waldump \
+	pg_walsummary:sql_walsummary \
+	pg_verifybackup:sql_verifybackup \
+	pg_combinebackup:sql_combinebackup \
+	pg_amcheck:sql_amcheck \
+	pg_archivecleanup:sql_archivecleanup \
+	pg_upgrade:sql_upgrade \
+	pgbench:sql_bench \
+	pg_isready:sql_isready \
+	pg_recvlogical:sql_recvlogical \
+	pg_receivewal:sql_receivewal \
+	pg_createsubscriber:sql_createsubscriber \
+	createdb:sql_createdb \
+	dropdb:sql_dropdb \
+	createuser:sql_createuser \
+	dropuser:sql_dropuser \
+	vacuumdb:sql_vacuumdb \
+	reindexdb:sql_reindexdb \
+	clusterdb:sql_clusterdb
 
 define install_hanzo_cli_links
 	@for pair in $(HANZO_SQL_CLI_LINKS); do \

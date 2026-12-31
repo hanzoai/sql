@@ -41,7 +41,7 @@ func LocalArch() string {
 }
 
 // IsCrossArch reports whether primaryArch and localArch are both known and distinct.
-// Whenever this returns true, physical PostgreSQL replication (pg_basebackup, pg_rewind,
+// Whenever this returns true, physical PostgreSQL replication (sql_basebackup, sql_rewind,
 // standby.signal / primary_conninfo) is strictly forbidden because PG data directories
 // and WAL binary layouts are incompatible across CPU architectures.
 func IsCrossArch(primaryArch, localArch string) bool {

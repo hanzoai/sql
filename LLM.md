@@ -4,12 +4,12 @@ Hanzo SQL 19.0 Relational Database Engine
 =========================================
 
 This repository contains the C source fork of Hanzo SQL 19.0 (`sqld`, `sql`,
-`sql-*`, `contrib/zap_fdw`, `contrib/hanzo_iam`) and its native Pure-PQ Quasar
+`sql_*`, `contrib/zap_fdw`, `contrib/hanzo_iam`) and its native Pure-PQ Quasar
 HA supervisor (`cmd/sqlha/`).
 
 ## hanzo-sql: the image, native Quasar HA (`hanzo-sql-ha`), and its reconciler
 
-`ghcr.io/hanzoai/sql` compiles `sqld`, `sql`, and the full `sql-*` CLI suite
+`ghcr.io/hanzoai/sql` compiles `sqld`, `sql`, and the full `sql_*` CLI suite
 (`/usr/local/bin/sql* -> /usr/lib/hanzo-sql/bin/*`) 100% from this repository's
 Hanzo SQL 19.0 GA C source fork on Ubuntu 26.04 LTS (OpenSSL 3.5+ native FIPS 203
 MLKEM1024 + FIPS 204 ML-DSA-65 + io_uring AIO, zero upstream `FROM postgres:*`
@@ -39,8 +39,8 @@ Binary ZAP v2 (`0x82` `OpRequest` -> `0x83` `OpResponse`, zero legacy
   `pg_reload_conf()`, and stale writer backend termination) on quorum or lease loss.
 - Standbys write `standby.signal` + `primary_conninfo` pointing at the Quasar lease
   owner, monitor WAL replay LSN, and when `QUASAR_TAKEOVER=1` win highest-LSN
-  selection + Quasar CAS BEFORE running `sql-ctl promote`. Demoted primaries run
-  `sql-rewind` against the new primary before rejoining as standbys.
+  selection + Quasar CAS BEFORE running `sql_ctl promote`. Demoted primaries run
+  `sql_rewind` against the new primary before rejoining as standbys.
 - `docker-entrypoint-initdb.d/02-hanzo-ha-fence.sql` installs `hanzo_ha_fence` and
   `hanzo_ha_assert_writer_epoch(p_service, p_expected_epoch)`.
 
@@ -90,7 +90,7 @@ The sidecar needs the server's socket directory shared with it, `SQL_USER`,
 `SQL_REPLICATION_USER`, and `PATRONI_RESTAPI_USERNAME`/`PATRONI_RESTAPI_PASSWORD`.
 
 Tests: `python3 bin/test_reconcile.py` starts a leader and a standby under Patroni
-(server binaries via `pg_config` on PATH, else the newest
+(server binaries via `sql_config` on PATH, else the newest
 `/usr/lib/postgresql/*/bin`; `patroni[raft]`, psycopg2 and PyYAML importable). It
 is run by hand, against the image's PostgreSQL major (18): CI has no server and the
 image has no raft extra. Last run on PostgreSQL 16.15 and 18.6.
@@ -102,7 +102,7 @@ reverse, so a cluster may mix them. The page layout is already the same on both.
 What could differ is what the server computes and then stores in an index, so:
 
 - `configure.ac`, `configure` and `meson.build` add `-ffp-contract=off` (aarch64
-  fuses `a*b+c` by default, x86-64 does not) and `-fsigned-char`. `pg_config`
+  fuses `a*b+c` by default, x86-64 does not) and `-fsigned-char`. `sql_config`
   hands both flags to every PGXS extension. PostGIS
   builds its core outside PGXS, so the Dockerfile passes them to it.
 - `entrypoint.sh` creates clusters with the builtin `C.UTF-8` locale. Sort order
