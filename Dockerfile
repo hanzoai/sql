@@ -23,6 +23,17 @@ RUN --mount=type=secret,id=GITHUB_TOKEN \
 COPY cmd/sqlha/ ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/hanzo-sql-ha .
 
+# The WAL archiver, which reaches S3 over Pure-PQ ZAP only. Its tests refuse every
+# other key exchange, certificate and scheme, so an image that ships it passed them.
+FROM golang:${GO_VERSION}-alpine AS archive-builder
+ENV GOTOOLCHAIN=auto CGO_ENABLED=0 \
+    GOPRIVATE=hanzo.ai/*
+WORKDIR /src/cmd/archive
+COPY cmd/archive/go.mod cmd/archive/go.sum ./
+RUN go mod download
+COPY cmd/archive/ ./
+RUN go test ./... && go build -trimpath -ldflags="-s -w" -o /out/hanzo-wal-archive .
+
 # Stage 2: Compile Hanzo SQL 19.0 GA 100% from our C source fork on Ubuntu 26.04 LTS
 # (OpenSSL 3.5+ native FIPS 203 ML-KEM / FIPS 204 ML-DSA + Linux io_uring AIO)
 FROM ubuntu:26.04 AS builder
@@ -283,6 +294,9 @@ COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 # Native hanzo-sql-ha supervisor backed by hanzoai/ha Quasar consensus
 COPY --from=sqlha-builder /out/hanzo-sql-ha /usr/local/bin/hanzo-sql-ha
 COPY sqlha.sh /usr/local/bin/sqlha
+
+# archive_command and restore_command: WAL to and from S3 over zap+pq:// (cmd/archive)
+COPY --from=archive-builder /out/hanzo-wal-archive /usr/local/bin/hanzo-wal-archive
 
 # Declarative role/database reconciler
 COPY bin/reconcile /usr/local/bin/reconcile

@@ -18,6 +18,9 @@ pg_cron, `contrib/zap_fdw`, and `contrib/hanzo_iam`, a self-contained
 `entrypoint.sh` (`SQL_*` env vars only), and `sqlha` -> `hanzo-sql-ha`
 (`cmd/sqlha/`), backed directly by `hanzoai/ha` Quasar consensus (`hanzod`
 Pure-PQ binary ZAP on `zap+pq://127.0.0.1:9182`, zero Patroni/Raft/gRPC/etcd).
+`hanzo-wal-archive` (`cmd/archive/`) archives, restores and verifies WAL in S3 over
+`zap+pq://` (TLS 1.3, MLKEM1024, ML-DSA, client certificate) and refuses every other
+scheme, key exchange and certificate; the image build runs its tests.
 `contrib/zap_fdw` speaks native binary SQL ZAP (`0x10..0x1F`) and Pure Native
 Binary ZAP v2 (`0x82` `OpRequest` -> `0x83` `OpResponse`, zero legacy
 `zap-proto/http` `0x01/0x02`).
