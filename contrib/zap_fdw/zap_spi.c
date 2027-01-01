@@ -804,13 +804,36 @@ zap_bin_sql_exec(const char *sql, uint32_t sql_len,
     *status = 0;
 }
 
+static bool
+zap_spi_query_bool(const char *sql)
+{
+    int ret = SPI_execute(sql, false, 1);
+
+    if (ret == SPI_OK_SELECT && SPI_processed == 1)
+    {
+        bool isnull = false;
+        Datum val = SPI_getbinval(SPI_tuptable->vals[0],
+                                  SPI_tuptable->tupdesc, 1, &isnull);
+        if (!isnull)
+            return DatumGetBool(val);
+    }
+    return false;
+}
+
 /*
  * Provision the tables the ORM's ZAP SQL and KV backends expect: a single
  * _entities store keyed by id (kind distinguishes rows, data holds the entity
  * as jsonb, which is what the ORM reads fields of with ->> and indexes) and the
- * _zap_kv store. A transaction advisory lock serializes workers so concurrent
- * CREATE IF NOT EXISTS can't race on the type catalog. Runs inside the caller's
- * transaction.
+ * _zap_kv store.
+ *
+ * Non-locking fast path: check pg_is_in_recovery() and catalog presence via
+ * to_regclass() / pg_attribute before acquiring any advisory or relation lock.
+ * PostgreSQL's CREATE INDEX IF NOT EXISTS acquires ShareLock on the parent
+ * table BEFORE checking whether the index already exists, which queues behind
+ * logical replication tablesync COPY (RowExclusiveLock) and deadlocks the
+ * apply worker. Only when a required object is missing (or legacy text columns
+ * still need conversion) do we take the transaction advisory lock and execute
+ * each guarded DDL statement. Runs inside the caller's transaction.
  *
  * A table an earlier version created with text columns is converted in place:
  * data to jsonb, the two timestamps to timestamptz. An empty value, the old
@@ -819,45 +842,93 @@ zap_bin_sql_exec(const char *sql, uint32_t sql_len,
 bool
 zap_ensure_tables(void)
 {
-    if (!zap_standby_can_write(RecoveryInProgress(), IsTransactionState(),
+    static const char *const legacy_text_check_sql =
+        "SELECT EXISTS ("
+        "  SELECT 1 FROM pg_attribute "
+        "  WHERE attrelid = to_regclass('_entities') "
+        "    AND attname IN ('data', 'created_at') "
+        "    AND NOT attisdropped "
+        "    AND atttypid = 'text'::regtype"
+        ")";
+
+    if (RecoveryInProgress() ||
+        !zap_standby_can_write(false, IsTransactionState(),
                                XactReadOnly, DefaultXactReadOnly, NULL, NULL))
         return false;
 
     SPI_connect();
+
+    if (zap_spi_query_bool("SELECT pg_is_in_recovery()"))
+    {
+        SPI_finish();
+        return false;
+    }
+
+    if (zap_spi_query_bool(
+            "SELECT to_regclass('_entities') IS NOT NULL "
+            "   AND to_regclass('_entities_kind') IS NOT NULL "
+            "   AND to_regclass('_zap_kv') IS NOT NULL "
+            "   AND NOT EXISTS ("
+            "     SELECT 1 FROM pg_attribute "
+            "     WHERE attrelid = to_regclass('_entities') "
+            "       AND attname IN ('data', 'created_at') "
+            "       AND NOT attisdropped "
+            "       AND atttypid = 'text'::regtype"
+            "   )"))
+    {
+        SPI_finish();
+        return true;
+    }
+
     SPI_execute("SELECT pg_advisory_xact_lock(491900001)", false, 0);
-    SPI_execute(
-        "CREATE TABLE IF NOT EXISTS _entities ("
-        "id text PRIMARY KEY, "
-        "kind text NOT NULL DEFAULT '', "
-        "data jsonb NOT NULL DEFAULT '{}'::jsonb, "
-        "created_at timestamptz NOT NULL DEFAULT now(), "
-        "updated_at timestamptz NOT NULL DEFAULT now(), "
-        "deleted boolean NOT NULL DEFAULT false)", false, 0);
-    SPI_execute(
-        "DO $do$ BEGIN "
-        "IF (SELECT data_type FROM information_schema.columns "
-        "    WHERE table_schema = current_schema() AND table_name = '_entities' AND column_name = 'data') = 'text' THEN "
-        "  ALTER TABLE _entities ALTER COLUMN data DROP DEFAULT; "
-        "  ALTER TABLE _entities ALTER COLUMN data TYPE jsonb USING (CASE WHEN data = '' THEN '{}' ELSE data END)::jsonb; "
-        "  ALTER TABLE _entities ALTER COLUMN data SET DEFAULT '{}'::jsonb; "
-        "END IF; "
-        "IF (SELECT data_type FROM information_schema.columns "
-        "    WHERE table_schema = current_schema() AND table_name = '_entities' AND column_name = 'created_at') = 'text' THEN "
-        "  ALTER TABLE _entities ALTER COLUMN created_at DROP DEFAULT, ALTER COLUMN updated_at DROP DEFAULT; "
-        "  ALTER TABLE _entities "
-        "    ALTER COLUMN created_at TYPE timestamptz USING (CASE WHEN created_at = '' THEN 'epoch' ELSE created_at END)::timestamptz, "
-        "    ALTER COLUMN updated_at TYPE timestamptz USING (CASE WHEN updated_at = '' THEN 'epoch' ELSE updated_at END)::timestamptz; "
-        "  ALTER TABLE _entities ALTER COLUMN created_at SET DEFAULT now(), ALTER COLUMN updated_at SET DEFAULT now(); "
-        "END IF; END $do$", false, 0);
-    SPI_execute("CREATE INDEX IF NOT EXISTS _entities_kind ON _entities (kind)", false, 0);
-    SPI_execute(
-        "CREATE TABLE IF NOT EXISTS _zap_kv ("
-        "key text PRIMARY KEY, "
-        "kind text NOT NULL DEFAULT '', "
-        "value jsonb NOT NULL DEFAULT '{}'::jsonb, "
-        "deleted boolean NOT NULL DEFAULT false, "
-        "created_at timestamptz NOT NULL DEFAULT now(), "
-        "updated_at timestamptz NOT NULL DEFAULT now())", false, 0);
+
+    if (!zap_spi_query_bool("SELECT to_regclass('_entities') IS NOT NULL"))
+    {
+        SPI_execute(
+            "CREATE TABLE IF NOT EXISTS _entities ("
+            "id text PRIMARY KEY, "
+            "kind text NOT NULL DEFAULT '', "
+            "data jsonb NOT NULL DEFAULT '{}'::jsonb, "
+            "created_at timestamptz NOT NULL DEFAULT now(), "
+            "updated_at timestamptz NOT NULL DEFAULT now(), "
+            "deleted boolean NOT NULL DEFAULT false)", false, 0);
+    }
+
+    if (zap_spi_query_bool(legacy_text_check_sql))
+    {
+        SPI_execute(
+            "DO $do$ BEGIN "
+            "IF (SELECT data_type FROM information_schema.columns "
+            "    WHERE table_schema = current_schema() AND table_name = '_entities' AND column_name = 'data') = 'text' THEN "
+            "  ALTER TABLE _entities ALTER COLUMN data DROP DEFAULT; "
+            "  ALTER TABLE _entities ALTER COLUMN data TYPE jsonb USING (CASE WHEN data = '' THEN '{}' ELSE data END)::jsonb; "
+            "  ALTER TABLE _entities ALTER COLUMN data SET DEFAULT '{}'::jsonb; "
+            "END IF; "
+            "IF (SELECT data_type FROM information_schema.columns "
+            "    WHERE table_schema = current_schema() AND table_name = '_entities' AND column_name = 'created_at') = 'text' THEN "
+            "  ALTER TABLE _entities ALTER COLUMN created_at DROP DEFAULT, ALTER COLUMN updated_at DROP DEFAULT; "
+            "  ALTER TABLE _entities "
+            "    ALTER COLUMN created_at TYPE timestamptz USING (CASE WHEN created_at = '' THEN 'epoch' ELSE created_at END)::timestamptz, "
+            "    ALTER COLUMN updated_at TYPE timestamptz USING (CASE WHEN updated_at = '' THEN 'epoch' ELSE updated_at END)::timestamptz; "
+            "  ALTER TABLE _entities ALTER COLUMN created_at SET DEFAULT now(), ALTER COLUMN updated_at SET DEFAULT now(); "
+            "END IF; END $do$", false, 0);
+    }
+
+    if (!zap_spi_query_bool("SELECT to_regclass('_entities_kind') IS NOT NULL"))
+        SPI_execute("CREATE INDEX IF NOT EXISTS _entities_kind ON _entities (kind)", false, 0);
+
+    if (!zap_spi_query_bool("SELECT to_regclass('_zap_kv') IS NOT NULL"))
+    {
+        SPI_execute(
+            "CREATE TABLE IF NOT EXISTS _zap_kv ("
+            "key text PRIMARY KEY, "
+            "kind text NOT NULL DEFAULT '', "
+            "value jsonb NOT NULL DEFAULT '{}'::jsonb, "
+            "deleted boolean NOT NULL DEFAULT false, "
+            "created_at timestamptz NOT NULL DEFAULT now(), "
+            "updated_at timestamptz NOT NULL DEFAULT now())", false, 0);
+    }
+
     SPI_finish();
     return true;
 }
